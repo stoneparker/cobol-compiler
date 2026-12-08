@@ -1,17 +1,14 @@
-CC = gcc
-FLEX = flex
-CFLAGS = -O2 -Wall -Wextra
+CC     = gcc
+CFLAGS = -Wall -Wextra -std=gnu11 -g
 
-.PHONY: all
-all: build/cobol_parser
+cobol: lex.yy.c parser.c semantico.c ast.c ast.h parser.h semantico.h tokens.h
+	$(CC) $(CFLAGS) -Wno-unused-function -o $@ lex.yy.c parser.c semantico.c ast.c
 
-build/cobol_parser: build/lex.yy.c parser.c parser.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -I. $(LDFLAGS) build/lex.yy.c parser.c -o $@
+lex.yy.c: cobol.l tokens.h
+	flex cobol.l
 
-build/lex.yy.c: cobol.l
-	mkdir -p build
-	$(FLEX) -o $@ $<
+teste_semantico: teste_semantico.c semantico.c ast.c ast.h semantico.h
+	$(CC) $(CFLAGS) -o $@ teste_semantico.c semantico.c ast.c
 
-.PHONY: test
-test: all
-	python3 tests/test_parser.py
+clean:
+	rm -f cobol teste_semantico lex.yy.c
