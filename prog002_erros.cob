@@ -13,25 +13,25 @@
        DATA DIVISION.
        FILE SECTION.
        WORKING-STORAGE SECTION.
-           77 WRK-VALOR1       PIC 9(10) VALUES 10.
-           77 WRK-VALOR2       PIC 9(10) VALUES ZEROS.
-           77 WRK-ABCDEFGHIJKLMNOPQRSTUVWXY123Z            PIC 9(2) VALUES 1.
-           77 WRK-B-            PIC 9(2) VALUES 1.
-           77 -WRK-C            PIC 9(2) VALUES ZEROS.
+            77 WRK-VALOR1       PIC 9(10) VALUES 10.
+            77 WRK-VALOR2       PIC 9(10) VALUES ZEROS.
+          77 WRK-ABCDEFGHIVWXY123Z            PIC 9(2) VALUES 1.
+          77 WRK-B            PIC 9(2) VALUES 1.
+          77 WRK-C            PIC 9(2) VALUES ZEROS.
 
-           01 WRK-TOTAIS.
-              05 WRK-TOTAL     PIC 9(10) VALUE 19.
+          01 WRK-TOTAIS.
+             05 WRK-TOTAL     PIC 9(10) VALUE 19.
 
        PROCEDURE DIVISION.
        MAIN-PROCEDURE.
-           DISPLAY "===== start =======
+           DISPLAY "===== start ======="
            MOVE 20 TO WRK-VALOR2.
            DISPLAY "MOVE 20 TO WRK-VALOR2 -->" WRK-VALOR2.
 
            MOVE WRK-VALOR1 TO WRK-VALOR2.
            DISPLAY "MOVE WRK-VALOR1 TO WRK-VALOR2 -->" WRK-VALOR2.
 
-      X    MOVE 70 TO WRK-VALOR1 WRK-VALOR2.
+           MOVE 70 TO WRK-VALOR1 WRK-VALOR2.
            DISPLAY "MOVE 70 TO WRK-VALOR1 WRK-VALOR2 -->" WRK-VALOR2.
 
            MOVE WRK-TOTAL OF WRK-TOTAIS TO WRK-VALOR2.
@@ -55,8 +55,8 @@
            ADD 1 1 GIVING WRK-A.
            DISPLAY "ADD B C GIVING A (A = B + C) -->" WRK-A.
 
-           DISPLAY "============ SUBTRACT =============
-      -    DISPLAY WRK-VALOR2".
+           DISPLAY "============ SUBTRACT ============="
+      -    DISPLAY "WRK-VALOR2".
            MOVE 99 TO WRK-A.
            MOVE 0 TO WRK-B.
            DISPLAY "A= 99, B= 0".

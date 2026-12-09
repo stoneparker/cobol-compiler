@@ -2,6 +2,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include "parser.h"
+
+static const char *fonte = "<stdin>";
 
 /* Layout de colunas do formato fixo (especificacao, secao 2.1):
   1-6   area de sequencia
@@ -37,39 +41,6 @@ void registrar_posicao_do_token(int tamanho_do_lexema) {
 
 #define YY_USER_ACTION registrar_posicao_do_token(yyleng);
 
-enum Token {
-  IDENTIFICATION = 258,
-  ENVIRONMENT,
-  DATA,
-  PROCEDURE,
-  DIVISION,
-  SECTION,
-  DISPLAY,
-  ACCEPT,
-  PERFORM,
-  STOP,
-  RUN,
-  IF,
-  ELSE,
-  MOVE,
-  NUMERICO,
-  STRING,
-  IDENTIFICADOR,
-  PONTO,
-  VIRGULA,
-  PONTO_VIRGULA,
-  ABRE_PARENTESES,
-  FECHA_PARENTESES,
-  IGUAL,
-  MULTIPLICACAO,
-  MAIS,
-  MENOS,
-  DIVISAO,
-  MENOR_QUE,
-  MAIOR_QUE,
-  POTENCIA
-};
-
 const char *nomes_dos_tokens[] = {
   "IDENTIFICATION",
   "ENVIRONMENT",
@@ -100,12 +71,16 @@ const char *nomes_dos_tokens[] = {
   "DIVISAO",
   "MENOR_QUE",
   "MAIOR_QUE",
-  "POTENCIA"
+  "POTENCIA",
+  "RESERVADA",
+  "FIGURA",
+  "DOIS_PONTOS"
 };
 
 const char *nome_token(int token) {
   return nomes_dos_tokens[token - IDENTIFICATION];
 }
+
 %}
 
 %option noyywrap
@@ -113,11 +88,25 @@ const char *nome_token(int token) {
 %option noinput
 %option case-insensitive
 
+/* Depois de PIC/PICTURE a cadeia da figura e um unico token (FIGURA):
+   ela pode conter caracteres como - + . , $ que fora dela teriam outro
+   significado. O ponto final que encerra a declaracao fica de fora. */
+%x FIGURA_PIC
+
 DIGITO [0-9]
 
 %%
 
+<FIGURA_PIC>[ \t\r\n]+
+<FIGURA_PIC>IS { return RESERVADA; }
+<FIGURA_PIC>[^ \t\r\n]*[^ \t\r\n.,;] { BEGIN(INITIAL); return FIGURA; }
+<FIGURA_PIC>"." { BEGIN(INITIAL); return PONTO; }
+<FIGURA_PIC>"," { BEGIN(INITIAL); return VIRGULA; }
+<FIGURA_PIC>";" { BEGIN(INITIAL); return PONTO_VIRGULA; }
+
 [ \t\r\n]+
+
+"*>"[^\n]*
 
 IDENTIFICATION { return IDENTIFICATION; }
 ENVIRONMENT { return ENVIRONMENT; }
@@ -139,21 +128,22 @@ MOVE { return MOVE; }
 \'[^\'\n]*\' { return STRING; }
 
 \"[^\"\n]* {
-  fprintf(stderr, "Erro lexico linha %d, coluna %d: literal iniciado com aspas duplas e nao encerrado: '%s'\n", linha_do_token, coluna_do_token, yytext);
+  fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: literal iniciado com aspas duplas e nao encerrado: '%s'\n", fonte, linha_do_token, coluna_do_token, yytext);
   quantidade_de_erros++;
 }
 
 \'[^\'\n]* {
-  fprintf(stderr, "Erro lexico linha %d, coluna %d: literal iniciado com aspa simples e nao encerrado: '%s'\n", linha_do_token, coluna_do_token, yytext);
+  fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: literal iniciado com aspa simples e nao encerrado: '%s'\n", fonte, linha_do_token, coluna_do_token, yytext);
   quantidade_de_erros++;
 }
 
 [A-Z0-9]([A-Z0-9-]*[A-Z0-9])? {
   if (yyleng > 30) {
-    fprintf(stderr, "Erro lexico linha %d, coluna %d: identificador com mais de 30 caracteres: '%s'\n", linha_do_token, coluna_do_token, yytext);
+    fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: identificador com mais de 30 caracteres: '%s'\n", fonte, linha_do_token, coluna_do_token, yytext);
     quantidade_de_erros++;
   } else {
-    return IDENTIFICADOR;
+    if (!strcasecmp(yytext, "PIC") || !strcasecmp(yytext, "PICTURE")) BEGIN(FIGURA_PIC);
+    return palavra_sintatica(yytext);
   }
 }
 
@@ -168,11 +158,11 @@ MOVE { return MOVE; }
     problema = "iniciando com hifen";
   }
 
-  fprintf(stderr, "Erro lexico linha %d, coluna %d: identificador %s: '%s'\n", linha_do_token, coluna_do_token, problema, yytext);
+  fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: identificador %s: '%s'\n", fonte, linha_do_token, coluna_do_token, problema, yytext);
   quantidade_de_erros++;
 
   if (yyleng > 30) {
-    fprintf(stderr, "Erro lexico linha %d, coluna %d: identificador com mais de 30 caracteres: '%s'\n", linha_do_token, coluna_do_token, yytext);
+    fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: identificador com mais de 30 caracteres: '%s'\n", fonte, linha_do_token, coluna_do_token, yytext);
     quantidade_de_erros++;
   }
 }
@@ -181,6 +171,7 @@ MOVE { return MOVE; }
 "," { return VIRGULA; }
 ";" { return PONTO_VIRGULA; }
 "(" { return ABRE_PARENTESES; }
+":" { return DOIS_PONTOS; }
 ")" { return FECHA_PARENTESES; }
 "=" { return IGUAL; }
 "*" { return MULTIPLICACAO; }
@@ -192,7 +183,7 @@ MOVE { return MOVE; }
 "**" { return POTENCIA; }
 
 . {
-  fprintf(stderr, "Erro lexico linha %d, coluna %d: caractere invalido '%s'\n", linha_do_token, coluna_do_token, yytext);
+  fprintf(stderr, "%s: Erro lexico linha %d, coluna %d: caractere invalido '%s'\n", fonte, linha_do_token, coluna_do_token, yytext);
   quantidade_de_erros++;
 }
 
@@ -362,7 +353,7 @@ void processar_continuacao(const char linha[], int ultima_coluna, int numero_lin
   mostrar_linha(numero_linha, linha, "continuacao");
 
   if (tamanho_texto == 0) {
-    fprintf(stderr, "Erro lexico linha %d: continuacao sem linha anterior\n", numero_linha);
+    fprintf(stderr, "%s: Erro lexico linha %d: continuacao sem linha anterior\n", fonte, numero_linha);
     quantidade_de_erros++;
     return;
   }
@@ -377,7 +368,7 @@ void processar_continuacao(const char linha[], int ultima_coluna, int numero_lin
     if (coluna <= ultima_coluna && linha[coluna - 1] == aspa_literal) {
       coluna++;
     } else {
-      fprintf(stderr, "Erro lexico linha %d: continuacao de literal sem aspas\n", numero_linha);
+      fprintf(stderr, "%s: Erro lexico linha %d: continuacao de literal sem aspas\n", fonte, numero_linha);
       quantidade_de_erros++;
     }
   } else {
@@ -411,7 +402,7 @@ char indicador_da_linha(const char linha[]) {
 
 void processar_indicador_invalido(const char linha[], char indicador, int ultima_coluna, int numero_linha) {
   mostrar_linha(numero_linha, linha, "INDICADOR INVALIDO");
-  fprintf(stderr, "Erro lexico linha %d: indicador invalido '%c' na coluna 7\n", numero_linha, indicador);
+  fprintf(stderr, "%s: Erro lexico linha %d: indicador invalido '%c' na coluna 7\n", fonte, numero_linha, indicador);
   quantidade_de_erros++;
 
   adicionar_linha_de_codigo(linha, ultima_coluna, numero_linha);
@@ -460,23 +451,19 @@ void preprocessar(FILE *arquivo) {
   verificar_literal_no_fim();
 }
 
-int main(int argc, char *argv[]) {
-  FILE *arquivo = stdin;
-
-  if (argc > 1) {
-    arquivo = fopen(argv[1], "r");
-    if (arquivo == NULL) {
-      perror(argv[1]);
-      return 1;
-    }
+static int executar_parser(void) {
+  size_t capacidade = (size_t)tamanho_texto + 1;
+  TokenCobol *tokens = malloc(capacidade * sizeof *tokens);
+  char *lexemas = malloc(2 * capacidade);
+  if (!tokens || !lexemas) {
+    fprintf(stderr, "%s: memoria insuficiente\n", fonte);
+    free(tokens);
+    free(lexemas);
+    return 1;
   }
 
-  preprocessar(arquivo);
-
-  if (arquivo != stdin) {
-    fclose(arquivo);
-  }
-
+  size_t total = 0;
+  char *destino = lexemas;
   /* Garante que a tabela de colunas saia antes dos erros dos tokens */
   fflush(stdout);
 
@@ -484,23 +471,51 @@ int main(int argc, char *argv[]) {
   printf("%-9s %-5s %-18s %s\n", "Lin:Col", "Area", "Token", "Lexema");
   printf("--------- ----- ------------------ ----------------\n");
 
-  yy_scan_string(texto_normalizado);
-
-  int token = yylex();
-  while (token != 0) {
-    const char *area = "B";
-    if (coluna_do_token <= COLUNA_FIM_AREA_A) {
-      area = "A";
-    }
-
-    printf("%4d:%-4d %-5s %-18s %s\n", linha_do_token, coluna_do_token, area, nome_token(token), yytext);
-
-    token = yylex();
+  int tipo;
+  while ((tipo = yylex()) != 0) {
+    const char *area = coluna_do_token <= COLUNA_FIM_AREA_A ? "A" : "B";
+    printf("%4d:%-4d %-5s %-18s %s\n", linha_do_token, coluna_do_token, area, nome_token(tipo), yytext);
+    memcpy(destino, yytext, yyleng + 1);
+    tokens[total++] = (TokenCobol){tipo, destino, linha_do_token, coluna_do_token};
+    destino += yyleng + 1;
   }
+  int linha = tamanho_texto ? linha_de_origem[tamanho_texto - 1] : 1;
+  int coluna = tamanho_texto ? coluna_de_origem[tamanho_texto - 1] + 1 : 1;
+  tokens[total] = (TokenCobol){0, "", linha, coluna};
+  int resultado = 1;
+  printf("\n=== ANALISE SINTATICA ===\n");
+  if (quantidade_de_erros) {
+    printf("Nao executada: %d erro(s) lexico(s) encontrado(s). "
+           "Corrija-os para analisar as divisoes.\n", quantidade_de_erros);
+  } else {
+    fflush(stdout);
+    resultado = analisar_sintaxe(tokens, fonte);
+  }
+  free(tokens);
+  free(lexemas);
+  return resultado;
+}
+int main(int argc, char *argv[]) {
+  FILE *arquivo = stdin;
 
-  if (quantidade_de_erros > 0) {
+  if (argc > 2) {
+    fprintf(stderr, "Uso: %s [fonte.cob]\n", argv[0]);
     return 1;
   }
+  if (argc == 2) {
+    fonte = argv[1];
+    arquivo = fopen(fonte, "r");
+    if (arquivo == NULL) {
+      perror(fonte);
+      return 1;
+    }
+  }
 
-  return 0;
+  preprocessar(arquivo);
+  if (arquivo != stdin) fclose(arquivo);
+
+  YY_BUFFER_STATE buffer = yy_scan_string(texto_normalizado);
+  int resultado = executar_parser();
+  yy_delete_buffer(buffer);
+  return resultado;
 }
