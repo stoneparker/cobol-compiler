@@ -305,6 +305,11 @@ e marca o fim.
   Literal sem fechamento é erro léxico.
 - **Pontuação e operadores:** `.`, `,`, `;`, `(`, `)`, `:`, `=`, `<`, `>`,
   `+`, `-`, `*`, `/`, `**`.
+- **Separadores:** `,` e `;` seguidos de espaço ou fim de linha valem como
+  espaço (`ADD 1, 2 TO A; DISPLAY A`). Eles aparecem na listagem de tokens,
+  mas `executar_parser` os retira antes de entregar o vetor ao parser. A
+  vírgula colada ao token seguinte continua: pode ser a vírgula decimal de
+  `DECIMAL-POINT IS COMMA` (`1,25`) ou separar subscritos (`T(I,J)`).
 
 ### O estado especial `FIGURA_PIC`
 
@@ -531,19 +536,18 @@ só para nível 88 (`analisar_set`), e comparação entre numérico e não numé
 
 ### 7.5 Diagnósticos e severidades (seção 6)
 
-`reportar(sev, pos, ...)` **acumula** os diagnósticos em vez de imprimir na
-hora. No fim, `emitir_diagnosticos` ordena por posição e imprime:
+A semântica é a única etapa que classifica cada diagnóstico com as quatro
+letras da seção 6 (`I`, `W`, `E`, `S`). A seção 10 explica o que cada nível
+significa e como ele decide o resultado da compilação. Aqui fica só o
+mecanismo:
 
-```
-[E] Erro semantico em prog.cob, linha 19, coluna 8: identificador 'DUPLO' duplicado ...
-```
-
-| Letra | Severidade | Efeito |
-| --- | --- | --- |
-| `I` | informativo | nada (ex.: item sem `VALUE`, item não usado) |
-| `W` | aviso | nada (ex.: truncamento em `MOVE`) |
-| `E` | erro | `semantico_houve_erros()` devolve 1 → sem geração, código 1 |
-| `S` | severo | idem |
+- `reportar(sev, pos, ...)` **acumula** o diagnóstico num vetor, em vez de
+  imprimir na hora. Assim a semântica analisa o programa inteiro e mostra
+  todos os problemas de uma vez.
+- No fim, `emitir_diagnosticos` ordena por linha e coluna, imprime cada um
+  com a sua letra e conta quantos houve de cada nível (`ResultadoSemantico`).
+- `semantico_houve_erros()` devolve 1 se houve algum `E` ou `S`. É essa
+  função que o `cobol.l` consulta para decidir se gera código.
 
 ---
 
@@ -672,23 +676,138 @@ O runtime não é compilado separadamente: o `.c` gerado faz
 
 ---
 
-## 10. Diagnósticos e códigos de saída: visão de conjunto
+## 10. Severidade dos erros (seção 6)
 
-| Etapa | Formato | Interrompe? |
-| --- | --- | --- |
-| pré-processamento/`COPY` | `arquivo:L:C: erro de COPY: ...` | sim (conta como erro léxico) |
-| léxico | `arquivo: Erro lexico linha L, coluna C: ...` | sim, o parser não roda |
-| sintático | `arquivo:L:C: erro sintatico: esperado X, encontrado Y` | sim, no primeiro erro |
-| sintático (aviso) | `arquivo:L:C: aviso: ...` | não |
-| semântico | `[I/W/E/S] ... em arquivo, linha L, coluna C: ...` | só com `E` ou `S` |
-| geração | `arquivo:L:C: erro/aviso de geracao: ...` | só com erro |
-| execução | `PROG: erro em tempo de execucao (linha L do fonte): ...` | o programa sai com código 1 |
+### 10.1 Os quatro níveis da especificação
 
-Em todas as etapas, `arquivo` e `L` vêm de `origem_arquivo`/`origem_linha`
-(seção 3.5), então um erro dentro de um copybook aponta o copybook.
+A seção 6 define quatro níveis. O que decide o nível é uma pergunta
+simples: **o programa ainda pode ser traduzido e executado como o autor
+pretendia?**
 
-Código de saída do compilador: **0** se gerou o executável, **1** se alguma
-etapa encontrou erro. Nesse caso, nenhum executável é criado.
+| Letra | Nível | Significado | A compilação continua? | Código de saída |
+| --- | --- | --- | --- | --- |
+| `I` | Informativo | sugestão de estilo ou observação; o programa está correto | sim | 0 |
+| `W` | Aviso (*warning*) | o programa é válido, mas algo pode não sair como o autor espera | sim | 0 |
+| `E` | Erro | o programa viola a gramática ou uma regra semântica; não há como traduzi-lo com segurança | não: nada é gerado nem ligado | 1 |
+| `S` | Severo | falha catastrófica: o próprio compilador não consegue continuar | não | 1 ou 2 |
+
+O ponto central está entre `W` e `E`. Um `W` descreve algo que **tem um
+comportamento definido**, mesmo que talvez indesejado: um `MOVE` que trunca
+sempre trunca do mesmo jeito. Um `E` descreve algo **sem significado
+válido**: não existe resultado correto para um `MOVE` de letras para um
+campo numérico. Por isso só `E` e `S` impedem a linkedição, como pede a
+seção 6.
+
+### 10.2 Exemplo com três níveis
+
+```cobol
+       01 NOME   PIC A(5) VALUE 'JOSE'.
+       01 CURTO  PIC X(2).
+       01 IDADE  PIC 9(2) VALUE 0.
+       PROCEDURE DIVISION.
+           MOVE 'ABCDE' TO CURTO
+           MOVE NOME TO IDADE
+```
+
+```
+[I] Info semantica em sev.cob, linha 6, coluna 8: item 'CURTO' sem VALUE (sem valor inicial definido)
+[W] Aviso semantico em sev.cob, linha 9, coluna 12: MOVE de '"ABCDE"' (5 posicoes) para 'CURTO' (2 posicoes): dado sera truncado
+[E] Erro semantico em sev.cob, linha 10, coluna 12: MOVE incompativel: dado alfabetico 'NOME' nao pode ser movido para o item numerico 'IDADE'
+```
+
+O compilador sai com código 1 e não cria o executável. Se a linha 10 for
+removida, sobram `I` e `W`: o programa compila, executa, e `CURTO` recebe
+`AB`.
+
+### 10.3 Exemplos de cada nível no código
+
+Os textos estão em `semantico.c`. Para ver a lista completa, procure por
+`reportar(SEV_`.
+
+| Nível | Exemplos de situações |
+| --- | --- |
+| `I` (`SEV_INFO`) | item elementar sem `VALUE`; item declarado e nunca usado; PIC editada (`ZZ9.99`), tratada como alfanumérica nas regras de tipo |
+| `W` (`SEV_AVISO`) | `MOVE` ou `VALUE` que trunca; valor negativo em item sem `S`; comparação entre numérico e não numérico; `SELECT` sem `FD` quando o arquivo nunca é usado; programa sem `STOP RUN`; PIC numérica com mais de 18 dígitos |
+| `E` (`SEV_ERRO`) | as quatro regras da seção 4 (`MOVE` de `PIC A` para `PIC 9`, nome duplicado, `PERFORM`/`GO TO` sem destino, arquivo sem `SELECT` ou `FD`); variável não declarada; referência ambígua; PIC inválida; operando não numérico em aritmética; nível 88 sem `VALUE` |
+| `S` (`SEV_SEVERO`) | a AST chegou vazia; memória insuficiente (a semântica encerra na hora com código 2) |
+
+Um mesmo problema pode mudar de nível conforme o contexto. Um `SELECT` sem
+`FD` é só `W` enquanto o arquivo não é usado; quando um `OPEN` usa esse
+arquivo, surge um `E` no `OPEN` (regra 4 da seção 4).
+
+**Item sem `VALUE`.** A seção 3.3 chama `VALUE` de "mandatória", mas
+muitos programas reais (inclusive os oficiais) declaram campos sem
+`VALUE`. Por isso o padrão é `I`. Compilando o compilador com
+`-DVALUE_OBRIGATORIO`, esse caso passa a ser `E` (macro
+`SEV_VALUE_AUSENTE` em `semantico.c`).
+
+### 10.4 Severidade nas outras etapas
+
+Só a semântica imprime a letra. As outras etapas usam o próprio formato,
+mas cada mensagem corresponde a um nível e tem o mesmo efeito:
+
+| Etapa | Mensagem | Nível equivalente | Efeito |
+| --- | --- | --- | --- |
+| pré-processamento/`COPY` | `arquivo:L:C: erro de COPY: copybook 'X' nao encontrado (procurado em ...)` | `E` | conta como erro léxico; o parser não roda |
+| léxico | `arquivo: Erro lexico linha L, coluna C: identificador com mais de 30 caracteres` | `E` | os erros léxicos são todos listados; o parser não roda |
+| sintático | `arquivo:L:C: erro sintatico: esperado X, encontrado Y` | `E` | a análise **para no primeiro erro**; a semântica não roda |
+| sintático | `arquivo:L:C: aviso: paragrafo 'P' fora da Area A` | `W` | nenhum |
+| semântico | `[I]`, `[W]`, `[E]`, `[S]` ... | o da letra | só `E` e `S` interrompem |
+| geração | `arquivo:L:C: aviso de geracao: ALTER nao e suportado na geracao de codigo: instrucao ignorada` | `W` | nenhum; a instrução é omitida do C |
+| geração | `arquivo:L:C: erro de geracao: ...` | `E` | o C é escrito, mas o GCC não é chamado |
+| geração | `erro de geracao: o GCC nao compilou`, ou o runtime não foi encontrado | `S` | falha do ambiente, não do fonte |
+| abertura do fonte | `arquivo: No such file or directory` | `S` | nada roda |
+
+**Por que o sintático para no primeiro erro e a semântica não?** Depois de
+um erro sintático, o parser não sabe onde está na gramática; continuar
+produziria uma cascata de erros falsos. Na semântica, cada verificação é
+independente, então dá para relatar tudo. A semântica ainda evita cascatas
+de outro jeito: um item com PIC inválida recebe a categoria `CAT_NENHUMA`,
+e nenhuma regra de tipo reclama dele de novo.
+
+**Limitação conhecida:** as mensagens léxicas, sintáticas e de geração não
+mostram a letra. A equivalência acima vale pelo efeito, não pelo texto. Para
+uniformizar, bastaria trocar o prefixo dessas mensagens por `[E]`/`[W]`/`[S]`.
+
+### 10.5 Como a severidade vira o código de saída
+
+O `executar_parser`, no fim do `cobol.l`, encadeia as decisões:
+
+```
+quantidade_de_erros > 0 (léxico/COPY)      → parser não roda           → código 1
+analisar_sintaxe() != 0                    → semântica não roda        → código 1
+semantico_houve_erros() (algum E ou S)     → geração não roda          → código 1
+gerar_codigo() com erros de geração        → GCC não é chamado         → código 1
+GCC falhou                                 → sem executável            → código 1
+nada disso                                 → saida/programa é criado   → código 0
+```
+
+Avisos (`W`) e informativos (`I`) nunca alteram esse caminho. Quando o
+código é 1, **nenhum executável é criado**. A `GERACAO DE CODIGO` mostra
+`Nao executada: o fonte tem erros; nenhum executavel foi gerado.`
+
+Em todas as etapas, o arquivo e a linha vêm de
+`origem_arquivo`/`origem_linha` (seção 3.5). Assim, um erro dentro de um
+copybook aponta o copybook, e não o fonte que fez o `COPY`.
+
+### 10.6 Erros em tempo de execução
+
+Eles ficam fora da escala da seção 6, que trata da compilação. O programa
+já foi gerado; o problema aparece com os dados reais. Exemplos: subscrito
+fora dos limites, `PERFORM` recursivo sem fim, `ACCEPT` sem entrada. O
+runtime (`rt_abortar`) imprime
+`PROG: erro em tempo de execucao (linha L do fonte): ...` e encerra o
+programa com código 1.
+
+### 10.7 Ao criar uma verificação nova
+
+Para escolher o nível, faça três perguntas em ordem:
+
+1. O compilador consegue continuar? Se não, use `S`.
+2. Existe uma tradução correta e bem definida para o que foi escrito? Se
+   não, use `E`.
+3. O resultado pode surpreender o autor (perda de dados, comparação
+   estranha)? Se sim, use `W`. Se for só estilo ou informação, use `I`.
 
 ---
 

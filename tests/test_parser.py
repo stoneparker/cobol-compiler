@@ -600,6 +600,14 @@ class CopyECallTest(unittest.TestCase):
         self.assertEqual(execucao.returncode, 1)
         self.assertIn("ACCEPT sem dados", execucao.stderr)
 
+    def test_virgula_e_ponto_e_virgula_como_separadores(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "01 N PIC 9(3) VALUE 1.\n01 M PIC 9(3) VALUE 2.\n" +
+            PROCEDURE + "INICIO.\n    ADD 1, 2 TO N, M; DISPLAY N, M;\n"
+            "    DISPLAY \"FIM\"; STOP RUN.")
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.stdout, "004005\nFIM\n")
+
     def test_recursao_sem_fim_nao_estoura_a_pilha(self):
         compilacao, execucao, _ = compilar_e_executar(
             ID + DATA + "01 N PIC 9(9) VALUE 0.\n" + PROCEDURE +
