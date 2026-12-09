@@ -1231,6 +1231,20 @@ static int executar_parser(void) {
     tokens[total++] = (TokenCobol){tipo, destino, linha_do_token, coluna_do_token};
     destino += yyleng + 1;
   }
+  /* Virgula e ponto e virgula seguidos de espaco (ou fim de linha) sao
+     separadores, equivalentes ao espaco (secao 2.2): nao vao para o parser.
+     A virgula colada ao token seguinte continua, porque pode ser decimal
+     (DECIMAL-POINT IS COMMA) ou separar subscritos, como em T(I,J). */
+  size_t mantidos = 0;
+  for (size_t i = 0; i < total; i++) {
+    const TokenCobol *t = &tokens[i];
+    int separador = t->tipo == PONTO_VIRGULA ||
+                    (t->tipo == VIRGULA &&
+                     (i + 1 == total || tokens[i + 1].linha != t->linha ||
+                      tokens[i + 1].coluna != t->coluna + 1));
+    if (!separador) tokens[mantidos++] = *t;
+  }
+  total = mantidos;
   int linha = tamanho_texto ? linha_de_origem[tamanho_texto - 1] : 1;
   int coluna = tamanho_texto ? coluna_de_origem[tamanho_texto - 1] + 1 : 1;
   tokens[total] = (TokenCobol){0, "", linha, coluna};
