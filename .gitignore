@@ -1,2 +1,4 @@
 *.cob
 *.yy.c
+/build/
+/__pycache__/

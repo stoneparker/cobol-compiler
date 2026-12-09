@@ -93,3 +93,23 @@ Paragrafo *ast_novo_paragrafo(const char *nome, int eh_secao, Posicao pos) {
   p->pos = pos;
   return p;
 }
+
+void *ast_alocar(size_t tamanho) {
+  return alocar_zerado(tamanho);
+}
+
+Expr *ast_nova_expr(TipoExpr tipo, const char *texto, Posicao pos) {
+  Expr *e = alocar_zerado(sizeof *e);
+  e->tipo = tipo;
+  e->texto = ast_dup(texto);
+  e->tamanho = texto ? (int)strlen(texto) : 0;
+  e->pos = pos;
+  return e;
+}
+
+Cond *ast_nova_cond(TipoCond tipo, Posicao pos) {
+  Cond *c = alocar_zerado(sizeof *c);
+  c->tipo = tipo;
+  c->pos = pos;
+  return c;
+}

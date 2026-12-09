@@ -1,4 +1,4 @@
-# Compilador COBOL: análises léxica, sintática e semântica
+# Compilador COBOL: análises léxica, sintática, semântica e geração de código
 
 O parser descendente recursivo em C recebe do lexer Flex o tipo, o lexema,
 a linha e a coluna de cada token. Ele lê fontes em formato fixo, valida as
@@ -11,7 +11,8 @@ Com Make:
 
 ```sh
 make                      # gera build/cobol
-./build/cobol programa.cob
+./build/cobol programa.cob   # analisa e gera ./programa (e programa.c)
+./programa                   # executa o programa compilado
 make test                 # teste da semantica e testes em Python
 ```
 
@@ -19,15 +20,28 @@ Sem Make:
 
 ```sh
 flex cobol.l
-gcc lex.yy.c parser.c semantico.c ast.c -o cobol_lexer
+gcc lex.yy.c parser.c semantico.c ast.c gerador.c -o cobol_lexer
 ./cobol_lexer programa.cob
+./programa
 ```
 
+Opções do compilador:
+
+| Opção | Efeito |
+| --- | --- |
+| `-o nome` | nome do executável (padrão: nome do fonte sem extensão, no diretório atual) |
+| `-C` | gera só o código C (`nome.c`), sem chamar o GCC |
+| `-x` | executa o programa logo depois de compilar |
+| `-q` | não imprime as tabelas das análises, só os diagnósticos |
+
+Exemplo: `./build/cobol -q -x tests/exemplo.cob` compila e executa em seguida.
+
 O executável mostra, nesta ordem: a separação de colunas, a tabela de
-tokens, o resultado da análise sintática e o da análise semântica (tabela de
-símbolos e contagem de diagnósticos). Cada etapa só roda se a anterior não
-tiver erros. O código de saída é 1 quando há erro léxico, sintático ou
-semântico de severidade E ou S, e 0 caso contrário.
+tokens, o resultado da análise sintática, o da análise semântica (tabela de
+símbolos e contagem de diagnósticos) e o da geração de código. Cada etapa só
+roda se a anterior não tiver erros. O código de saída é 1 quando há erro
+léxico, sintático, semântico de severidade E ou S ou de geração; nesse caso
+nenhum executável é gerado. Caso contrário, o código de saída é 0.
 
 Quando a análise termina sem erros, o executável imprime no stdout o resultado
 de cada divisão reconhecida: o `PROGRAM-ID` e os parágrafos da
@@ -82,6 +96,65 @@ A AST cobre `MOVE`, `DISPLAY`, `ACCEPT`, `PERFORM`, `GO TO`, `IF`,
 O teste `teste_semantico.c` exercita a semântica com ASTs montadas à mão.
 
 A expansão de `COPY` e a geração de código pertencem às etapas seguintes.
+
+## Geração de código (seção 5)
+
+A especificação permite gerar C diretamente, sem código intermediário. O
+módulo `gerador.c` percorre a AST já validada pela análise semântica, gera
+`nome.c` e chama `gcc -O1 -w -o nome nome.c -lm`. O C gerado inclui
+`runtime/cobol_rt.c`, que implementa a semântica do COBOL. O compilador
+procura o runtime ao lado do executável (`runtime/` ou `../runtime/`); a
+variável `COBOL_RUNTIME` indica outro caminho.
+
+Tradução adotada:
+
+- **Dados.** Cada item 01/77 vira um vetor de bytes no formato `USAGE
+  DISPLAY`: números como dígitos ASCII, com o sinal embutido no último
+  dígito ou separado (`SIGN SEPARATE`). Os registros de um `FD` compartilham
+  o mesmo vetor, e `REDEFINES` aponta para a mesma memória. `OCCURS` (com
+  subscritos e `INDEXED BY`) e referência parcial `NOME(i:n)` verificam os
+  limites em tempo de execução. `VALUE` inicializa os itens; sem `VALUE`,
+  numéricos começam com zero e os demais com espaços.
+- **Aritmética.** Decimal de ponto fixo com mantissa de 128 bits (até 37
+  dígitos), com truncamento ou `ROUNDED` no destino, `ON SIZE ERROR` /
+  `NOT ON SIZE ERROR`, `GIVING` e `REMAINDER`. `COMPUTE` aceita `+ - * / **`
+  com precedência e parênteses.
+- **MOVE.** Conversão entre categorias: alfanumérico com preenchimento e
+  truncamento (ou `JUSTIFIED RIGHT`), numérico alinhado pelo ponto decimal,
+  PIC editada (`Z * 9 . , B 0 / + - CR DB $` e símbolos flutuantes) e
+  `BLANK WHEN ZERO`. `MOVE`/`ADD`/`SUBTRACT CORRESPONDING` também são aceitos.
+- **Controle.** A PROCEDURE DIVISION vira uma função `executar(de, ate)`. Cada
+  parágrafo ou seção é um rótulo. `GO TO` é `goto`. `PERFORM` (de parágrafo,
+  seção ou `THRU`) chama a função com a faixa e volta ao fim do último
+  parágrafo. Também são tratados `PERFORM ... TIMES/UNTIL/VARYING ...
+  AFTER`, `WITH TEST AFTER`, `PERFORM` em linha, `EXIT PERFORM/PARAGRAPH/
+  SECTION/PROGRAM`, `NEXT SENTENCE`, `STOP RUN` e `GOBACK`.
+- **Condições.** `IF` e `EVALUATE` (`TRUE`, `ALSO`, `THRU`, `ANY`, `OTHER`)
+  com `AND/OR/NOT`, condições abreviadas (`A = 1 OR 2`), nomes de nível 88
+  (vários valores e faixas, `SET ... TO TRUE`) e testes de classe
+  (`NUMERIC`, `ALPHABETIC`, `POSITIVE`...).
+- **E/S.** `DISPLAY` (com `NO ADVANCING`; numéricos com sinal e ponto
+  decimal, como no GnuCOBOL), `ACCEPT` do teclado e `FROM DATE/DAY/TIME/
+  DAY-OF-WEEK`. Arquivos `LINE SEQUENTIAL` (uma linha por registro) e
+  `SEQUENTIAL` (registros de tamanho fixo) com `OPEN`, `READ ... INTO`, `AT
+  END`, `WRITE ... FROM`, `ADVANCING`, `REWRITE`, `CLOSE` e `FILE STATUS`.
+- **Strings e funções.** `STRING`, `UNSTRING`, `INSPECT` (`TALLYING`,
+  `REPLACING`, `CONVERTING`, `BEFORE/AFTER INITIAL`), `INITIALIZE`,
+  `SEARCH`/`SEARCH ALL` e funções intrínsecas (`UPPER-CASE`, `LOWER-CASE`,
+  `REVERSE`, `TRIM`, `LENGTH`, `MOD`, `REM`, `INTEGER`, `MAX`, `MIN`, `SUM`,
+  `SQRT`, `RANDOM`, `NUMVAL`, `CURRENT-DATE`, `INTEGER-OF-DATE` etc.).
+
+Erros em tempo de execução, como subscrito fora dos limites ou arquivo
+inexistente sem `FILE STATUS`, encerram o programa com código 1 e informam a
+linha do fonte COBOL. Ex.: `PROG: erro em tempo de execucao (linha 13 do
+fonte): arquivo ARQ (dados.txt): arquivo nao encontrado (status 35)`.
+
+Limitações conhecidas, avisadas na compilação (`arquivo:linha:coluna: aviso
+de geracao: ...`): `CALL`, `ALTER` e `START` são ignorados; arquivos
+`INDEXED` e `RELATIVE` são tratados como sequenciais; `USAGE COMP` e `COMP-3`
+são armazenados como `DISPLAY`, então o tamanho do registro pode diferir do
+GnuCOBOL. Uma função intrínseca não suportada é erro de geração e impede o
+executável.
 
 ## Regras da especificação tratadas como aviso
 

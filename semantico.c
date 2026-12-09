@@ -244,8 +244,10 @@ static int analisar_pic(const char *pic, Posicao pos, Tipo *t) {
   }
 
   if (nao_suportado) {
-    reportar(SEV_AVISO, pos,
-             "PICTURE '%s': simbolo '%c' nao suportado (PICTURE editada); item tratado como alfanumerico",
+    /* A geracao de codigo formata o valor conforme a PICTURE editada;
+       para as regras de tipo, o item e numerico editado (alfanumerico). */
+    reportar(SEV_INFO, pos,
+             "PICTURE '%s' editada (simbolo '%c'): item numerico editado, usado para exibicao",
              pic, simbolo_nao_suportado);
     t->cat = CAT_ALFANUMERICA;
     t->editado = 1;
@@ -720,6 +722,7 @@ static const char *rotulo_comando(TipoComando tipo) {
     case CMD_READ: return "READ";
     case CMD_WRITE: return "WRITE";
     case CMD_CLOSE: return "CLOSE";
+    case CMD_REWRITE: return "REWRITE";
     default: return "?";
   }
 }
@@ -765,6 +768,13 @@ static void verificar_move(const Comando *c, const Operando *origem, const Tipo 
 static void analisar_move(const Comando *c) {
   Tipo src;
 
+  if (c->origem == NULL && c->expr != NULL) {
+    /* Origem calculada (FUNCTION, LENGTH OF): so os destinos. */
+    for (const Operando *d = c->destino; d != NULL; d = d->proximo) {
+      if (d->tipo == OP_IDENT) tipo_do_operando(d, &src);
+    }
+    return;
+  }
   if (c->origem == NULL || c->destino == NULL) {
     reportar(SEV_ERRO, c->pos, "MOVE malformado: falta origem ou destino");
     return;
@@ -826,6 +836,132 @@ static void analisar_condicao(const Comando *c) {
   }
 }
 
+/* ---- Expressoes e condicoes completas (Expr/Cond) ---- */
+
+/* Operando temporario para reaproveitar resolver/tipo_do_operando. */
+static int operando_de(const Expr *e, Operando *op) {
+  memset(op, 0, sizeof *op);
+  op->pos = e->pos;
+  switch (e->tipo) {
+    case EX_NUM:
+      op->tipo = OP_NUM_LIT;
+      op->texto = e->texto;
+      return 1;
+    case EX_STR:
+      op->tipo = OP_STR_LIT;
+      op->texto = "\"?\""; /* so o tipo interessa */
+      return 1;
+    case EX_REF:
+      if (e->tamanho_de) return 0;
+      op->tipo = OP_IDENT;
+      op->texto = e->texto;
+      op->qualificadores = e->qualificadores;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static void verificar_expr(const Expr *e);
+
+static void verificar_lista(const Expr *e) {
+  for (; e != NULL; e = e->proximo) verificar_expr(e);
+}
+
+/* Resolve todos os nomes da expressao (identificadores, subscritos,
+   referencias parciais e argumentos de funcoes). */
+static void verificar_expr(const Expr *e) {
+  if (e == NULL) return;
+  switch (e->tipo) {
+    case EX_REF: {
+      Operando op;
+      operando_de(e, &op);
+      op.tipo = OP_IDENT;
+      op.texto = e->texto;
+      op.qualificadores = e->qualificadores;
+      resolver(&op);
+      verificar_lista(e->indices);
+      break;
+    }
+    case EX_BIN:
+      verificar_expr(e->esq);
+      verificar_expr(e->dir);
+      break;
+    case EX_NEG:
+      verificar_expr(e->esq);
+      break;
+    case EX_FUNC:
+      verificar_lista(e->args);
+      break;
+    default:
+      break;
+  }
+  verificar_expr(e->ref_inicio);
+  verificar_expr(e->ref_tamanho);
+}
+
+static int eh_numerico(const Tipo *t) {
+  return t->cat == CAT_NUMERICA || t->literal_digitos;
+}
+
+static void verificar_cond(const Cond *c, Posicao pos) {
+  if (c == NULL) return;
+  switch (c->tipo) {
+    case CD_E:
+    case CD_OU:
+      verificar_cond(c->a, pos);
+      verificar_cond(c->b, pos);
+      break;
+    case CD_NAO:
+      verificar_cond(c->a, pos);
+      break;
+    case CD_CLASSE:
+      verificar_expr(c->esq);
+      break;
+    case CD_NOME: {
+      Operando op;
+      if (!operando_de(c->esq, &op) || op.tipo != OP_IDENT) {
+        reportar(SEV_ERRO, c->pos, "condicao invalida: esperado nome de condicao (88) ou comparacao");
+        verificar_expr(c->esq);
+        break;
+      }
+      int idx = resolver(&op);
+      if (idx >= 0 && simbolos[idx].item->nivel != 88) {
+        reportar(SEV_ERRO, c->pos,
+                 "'%s' nao e um nome de condicao (nivel 88); falta operador de comparacao",
+                 op.texto);
+      }
+      verificar_lista(c->esq->indices);
+      break;
+    }
+    case CD_REL: {
+      Operando a, b;
+      Tipo ta, tb;
+      int a_simples = operando_de(c->esq, &a) && c->esq->tipo != EX_FIG;
+      int b_simples = operando_de(c->dir, &b) && c->dir->tipo != EX_FIG;
+      int a_ok = a_simples ? tipo_do_operando(&a, &ta) : (verificar_expr(c->esq), 0);
+      int b_ok = b_simples ? tipo_do_operando(&b, &tb) : (verificar_expr(c->dir), 0);
+      if (a_simples) verificar_lista(c->esq->indices);
+      if (b_simples) verificar_lista(c->dir->indices);
+      if (a_ok && b_ok && ta.cat != CAT_NENHUMA && tb.cat != CAT_NENHUMA &&
+          c->esq->ref_inicio == NULL && c->dir->ref_inicio == NULL &&
+          eh_numerico(&ta) != eh_numerico(&tb)) {
+        reportar(SEV_AVISO, c->pos, "comparacao entre dado numerico e nao numerico ('%s' %s '%s')",
+                 c->esq->tipo == EX_STR ? "literal" : c->esq->texto, c->rel,
+                 c->dir->tipo == EX_STR ? "literal" : c->dir->texto);
+      }
+      break;
+    }
+  }
+}
+
+static void verificar_extras(const Comando *c) {
+  for (const Verificar *v = c->verificar; v != NULL; v = v->proximo) {
+    if (v->expr) verificar_expr(v->expr);
+    if (v->cond) verificar_cond(v->cond, c->pos);
+  }
+}
+
 static const char *rotulo_aritmetico(TipoComando tipo) {
   switch (tipo) {
     case CMD_ADD: return "ADD";
@@ -875,8 +1011,27 @@ static void analisar_aritmetica(const Comando *c) {
   }
 }
 
+static void analisar_set(const Comando *c) {
+  if (c->opcao != SET_VERDADEIRO) return;
+  for (const Expr *e = c->alvos; e != NULL; e = e->proximo) {
+    Operando op;
+    if (!operando_de(e, &op) || op.tipo != OP_IDENT) continue;
+    int idx = resolver(&op);
+    if (idx >= 0 && simbolos[idx].item->nivel != 88) {
+      reportar(SEV_ERRO, e->pos, "SET '%s' TO TRUE: '%s' nao e um nome de condicao (nivel 88)",
+               e->texto, e->texto);
+    }
+  }
+}
+
 static void analisar_comandos(const Comando *c, int *tem_stop_run) {
   for (; c != NULL; c = c->proximo) {
+    verificar_extras(c);
+    analisar_comandos(c->corpo, tem_stop_run);
+    analisar_comandos(c->corpo_nao, tem_stop_run);
+    for (const Quando *q = c->quandos; q != NULL; q = q->proximo) {
+      analisar_comandos(q->comandos, tem_stop_run);
+    }
     switch (c->tipo) {
       case CMD_MOVE:
         analisar_move(c);
@@ -907,6 +1062,7 @@ static void analisar_comandos(const Comando *c, int *tem_stop_run) {
       case CMD_PERFORM:
       case CMD_GOTO: {
         const char *instrucao = c->tipo == CMD_PERFORM ? "PERFORM" : "GO TO";
+        if (c->em_linha) break; /* PERFORM ... END-PERFORM: sem destino */
         if (c->alvo[0] == '\0') {
           reportar(SEV_ERRO, c->pos, "%s sem paragrafo ou secao de destino", instrucao);
         } else if (!paragrafo_existe(c->alvo)) {
@@ -923,7 +1079,7 @@ static void analisar_comandos(const Comando *c, int *tem_stop_run) {
       }
 
       case CMD_IF:
-        analisar_condicao(c);
+        if (c->condicao == NULL) analisar_condicao(c); /* AST montada a mao */
         analisar_comandos(c->entao, tem_stop_run);
         analisar_comandos(c->senao, tem_stop_run);
         break;
@@ -936,6 +1092,7 @@ static void analisar_comandos(const Comando *c, int *tem_stop_run) {
       case CMD_OPEN:
       case CMD_READ:
       case CMD_WRITE:
+      case CMD_REWRITE:
       case CMD_CLOSE:
         if (c->arquivo[0] == '\0') {
           reportar(SEV_ERRO, c->pos, "%s sem nome de arquivo", rotulo_comando(c->tipo));
@@ -958,6 +1115,13 @@ static void analisar_comandos(const Comando *c, int *tem_stop_run) {
       case CMD_DIVIDE:
       case CMD_COMPUTE:
         analisar_aritmetica(c);
+        break;
+
+      case CMD_SET:
+        analisar_set(c);
+        break;
+
+      default: /* nomes ja conferidos em verificar_extras */
         break;
     }
   }

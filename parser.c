@@ -24,6 +24,9 @@ typedef struct {
   int virgula_decimal; /* SPECIAL-NAMES. DECIMAL-POINT IS COMMA. */
   int em_working;      /* declaracoes de WORKING-STORAGE ou LOCAL-STORAGE */
   int avisos;
+  int sentenca;        /* numero da sentenca corrente (NEXT SENTENCE) */
+  int secao_dados;     /* 0 WORKING/LOCAL, 1 FILE, 2 LINKAGE */
+  ItemDados *indices;  /* INDEXED BY, anexados ao fim dos itens */
 
   /* AST entregue a analise semantica (ast.h). */
   Programa *programa;
@@ -205,70 +208,163 @@ static int colados(const TokenCobol *a, const TokenCobol *b) {
   return a->linha == b->linha && b->coluna == a->coluna + (int)strlen(a->texto);
 }
 
-static void literal(Parser *p) {
-  aceitar(p, "ALL");
+static Posicao posicao(const TokenCobol *t) {
+  Posicao pos = {t->linha, t->coluna};
+  return pos;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressoes                                                          */
+/* ------------------------------------------------------------------ */
+
+static Figurativa figurativa(const TokenCobol *t) {
+  if (igual(t, "SPACE") || igual(t, "SPACES")) return FIG_ESPACO;
+  if (igual(t, "HIGH-VALUE") || igual(t, "HIGH-VALUES")) return FIG_ALTO;
+  if (igual(t, "LOW-VALUE") || igual(t, "LOW-VALUES")) return FIG_BAIXO;
+  if (igual(t, "QUOTE") || igual(t, "QUOTES")) return FIG_ASPAS;
+  if (igual(t, "NULL") || igual(t, "NULLS")) return FIG_NULO;
+  return FIG_ZERO;
+}
+
+/* Literal numerico, alfanumerico ou constante figurativa, com ALL opcional.
+   TRUE e FALSE (SET ... TO TRUE) viram EX_PALAVRA. */
+static Expr *literal(Parser *p) {
+  int todos = aceitar(p, "ALL");
   if (!constante(p)) erro(p, "literal");
   const TokenCobol *t = p->token++;
-  /* Com DECIMAL-POINT IS COMMA, 5,37 chega do lexer como 5 , 37. */
-  if (p->virgula_decimal && t->tipo == NUMERICO && atual(p, ",") &&
-      p->token[1].tipo == NUMERICO && colados(t, p->token) &&
-      colados(p->token, p->token + 1)) p->token += 2;
+  Expr *e;
+  if (t->tipo == NUMERICO) {
+    char texto[160];
+    snprintf(texto, sizeof texto, "%s", t->texto);
+    /* Com DECIMAL-POINT IS COMMA, 5,37 chega do lexer como 5 , 37. */
+    if (p->virgula_decimal && atual(p, ",") && p->token[1].tipo == NUMERICO &&
+        colados(t, p->token) && colados(p->token, p->token + 1)) {
+      snprintf(texto, sizeof texto, "%s.%s", t->texto, p->token[1].texto);
+      p->token += 2;
+    }
+    e = ast_nova_expr(EX_NUM, texto, posicao(t));
+  } else if (t->tipo == STRING) {
+    /* Sem as aspas externas; aspas duplicadas ("") valem uma. */
+    size_t n = strlen(t->texto), k = 0;
+    char aspa = t->texto[0];
+    char *conteudo = ast_alocar(n);
+    for (size_t i = 1; i + 1 < n; i++) {
+      conteudo[k++] = t->texto[i];
+      if (t->texto[i] == aspa && t->texto[i + 1] == aspa && i + 2 < n) i++;
+    }
+    e = ast_nova_expr(EX_STR, conteudo, posicao(t));
+    e->tamanho = (int)k;
+    free(conteudo);
+  } else if (igual(t, "TRUE") || igual(t, "FALSE")) {
+    e = ast_nova_expr(EX_PALAVRA, t->texto, posicao(t));
+  } else {
+    e = ast_nova_expr(EX_FIG, t->texto, posicao(t));
+    e->figurativa = figurativa(t);
+  }
+  e->todos = todos;
+  return e;
 }
 
 /* Nomes de funcoes intrinsecas podem coincidir com palavras reservadas
    (RANDOM, LENGTH...). */
-static void nome_funcao(Parser *p) {
-  if (p->token->tipo == IDENTIFICADOR || p->token->tipo == RESERVADA) p->token++;
+static const TokenCobol *nome_funcao(Parser *p) {
+  const TokenCobol *t = p->token;
+  if (t->tipo == IDENTIFICADOR || t->tipo == RESERVADA) p->token++;
   else erro(p, "nome de funcao");
+  return t;
 }
 
-static void expressao(Parser *p);
-static void operando(Parser *p);
+static Expr *expressao(Parser *p);
 
-static void referencia(Parser *p) {
+/* (inicio:tamanho) de uma referencia parcial, ja depois do '(' e de inicio. */
+static void referencia_parcial(Parser *p, Expr *e, Expr *inicio) {
+  e->ref_inicio = inicio;
+  if (!atual(p, ")")) e->ref_tamanho = expressao(p);
+}
+
+static Expr *referencia(Parser *p) {
+  const TokenCobol *t = p->token;
+  /* LENGTH OF X: registrador especial com o tamanho de X. */
+  if (t->tipo == IDENTIFICADOR && igual(t, "LENGTH") && igual(t + 1, "OF")) {
+    p->token += 2;
+    Expr *e = referencia(p);
+    e->tamanho_de = 1;
+    return e;
+  }
   nome(p);
+  Expr *e = ast_nova_expr(EX_REF, t->texto, posicao(t));
   for (;;) {
     if (aceitar(p, "OF") || aceitar(p, "IN")) {
+      const TokenCobol *q = p->token;
       nome(p);
+      AST_ANEXAR(e->qualificadores, ast_novo_qualificador(q->texto));
     } else if (aceitar(p, "(")) {
-      expressao(p);
+      Expr *primeiro = expressao(p);
       if (aceitar(p, ":")) {
-        /* Referencia parcial: NOME(inicio:tamanho), tamanho opcional. */
-        if (!atual(p, ")")) expressao(p);
+        referencia_parcial(p, e, primeiro);
       } else {
+        AST_ANEXAR(e->indices, primeiro);
         while (!atual(p, ")")) {
           aceitar(p, ",");
-          expressao(p);
+          AST_ANEXAR(e->indices, expressao(p));
         }
       }
       exigir(p, ")");
     } else {
-      return;
+      return e;
     }
   }
 }
 
-static void operando(Parser *p) {
-  if (constante(p) || atual(p, "ALL")) {
-    literal(p);
-  } else if (aceitar(p, "FUNCTION")) {
-    nome_funcao(p);
-    /* Argumentos e, opcionalmente, referencia parcial: FUNCTION F(A)(1:8). */
+static Expr *operando(Parser *p) {
+  if (constante(p) || (atual(p, "ALL") && p->token[1].tipo != IDENTIFICADOR))
+    return literal(p);
+  if (aceitar(p, "ALL")) { /* ALL identificador (UNSTRING, INSPECT) */
+    Expr *e = referencia(p);
+    e->todos = 1;
+    return e;
+  }
+  if (atual(p, "FUNCTION")) {
+    const TokenCobol *t = p->token++;
+    const TokenCobol *n = nome_funcao(p);
+    Expr *e = ast_nova_expr(EX_FUNC, n->texto, posicao(t));
+    /* Argumentos e/ou referencia parcial: F(A), F(A)(1:8), CURRENT-DATE(1:8) */
+    int primeiro_grupo = 1;
     while (aceitar(p, "(")) {
-      if (!atual(p, ")")) expressao(p);
-      if (aceitar(p, ":")) {
-        if (!atual(p, ")")) expressao(p);
+      if (atual(p, ")")) {
+        p->token++;
+        primeiro_grupo = 0;
+        continue;
+      }
+      Expr *arg;
+      if (atual(p, "LEADING") || atual(p, "TRAILING")) {
+        arg = ast_nova_expr(EX_PALAVRA, p->token->texto, posicao(p->token));
+        p->token++;
       } else {
+        arg = expressao(p);
+      }
+      if (aceitar(p, ":")) {
+        referencia_parcial(p, e, arg);
+      } else if (primeiro_grupo) {
+        AST_ANEXAR(e->args, arg);
         while (!atual(p, ")")) {
           aceitar(p, ",");
-          expressao(p);
+          if (atual(p, "LEADING") || atual(p, "TRAILING")) {
+            AST_ANEXAR(e->args, ast_nova_expr(EX_PALAVRA, p->token->texto, posicao(p->token)));
+            p->token++;
+          } else {
+            AST_ANEXAR(e->args, expressao(p));
+          }
         }
+      } else {
+        erro(p, ":");
       }
       exigir(p, ")");
+      primeiro_grupo = 0;
     }
-  } else {
-    referencia(p);
+    return e;
   }
+  return referencia(p);
 }
 
 static int operador(const Parser *p) {
@@ -280,104 +376,305 @@ static int operador(const Parser *p) {
   }
 }
 
-static void expressao_com_precedencia(Parser *p, int minima) {
-  if (!aceitar(p, "+")) aceitar(p, "-");
+static Expr *expressao_com_precedencia(Parser *p, int minima) {
+  const TokenCobol *inicio = p->token;
+  int negativo = 0;
+  if (!aceitar(p, "+")) negativo = aceitar(p, "-");
+  Expr *e;
   if (aceitar(p, "(")) {
-    expressao(p);
+    e = expressao(p);
     exigir(p, ")");
   } else {
-    operando(p);
+    e = operando(p);
+  }
+  if (negativo) {
+    Expr *n = ast_nova_expr(EX_NEG, NULL, posicao(inicio));
+    n->esq = e;
+    e = n;
   }
   int precedencia;
   while ((precedencia = operador(p)) >= minima) {
-    p->token++;
-    expressao_com_precedencia(p, precedencia + (precedencia != 3));
+    const TokenCobol *t = p->token++;
+    Expr *b = ast_nova_expr(EX_BIN, NULL, posicao(t));
+    b->op = t->tipo == MAIS ? '+' : t->tipo == MENOS ? '-' : t->tipo == MULTIPLICACAO ? '*'
+          : t->tipo == DIVISAO ? '/' : '^';
+    b->esq = e;
+    b->dir = expressao_com_precedencia(p, precedencia + (precedencia != 3));
+    e = b;
   }
+  return e;
 }
 
-static void expressao(Parser *p) {
-  expressao_com_precedencia(p, 1);
+static Expr *expressao(Parser *p) {
+  return expressao_com_precedencia(p, 1);
 }
 
-/* Consome um operador relacional e devolve '=', '<' ou '>' (0 se nao ha). */
-static char comparador(Parser *p) {
-  if (aceitar(p, "=")) return '=';
-  if (aceitar(p, ">")) {
-    aceitar(p, "=");
-    return '>';
-  }
-  if (aceitar(p, "<")) {
-    if (!aceitar(p, "=")) aceitar(p, ">");
-    return '<';
-  }
-  if (aceitar(p, "EQUAL")) {
+/* ------------------------------------------------------------------ */
+/* Condicoes                                                           */
+/* ------------------------------------------------------------------ */
+
+static int eh_comparador(const TokenCobol *t) {
+  return igual(t, "=") || igual(t, "<") || igual(t, ">") || igual(t, "EQUAL") ||
+         igual(t, "GREATER") || igual(t, "LESS");
+}
+
+/* Consome um operador relacional e o escreve em rel ("=", "<", ">", "<=",
+   ">=", "<>"). Devolve 0 se nao ha operador. */
+static int comparador(Parser *p, char rel[3]) {
+  if (aceitar(p, "=")) {
+    strcpy(rel, "=");
+  } else if (aceitar(p, ">")) {
+    strcpy(rel, aceitar(p, "=") ? ">=" : ">");
+  } else if (aceitar(p, "<")) {
+    strcpy(rel, aceitar(p, "=") ? "<=" : aceitar(p, ">") ? "<>" : "<");
+  } else if (aceitar(p, "EQUAL")) {
     aceitar(p, "TO");
-    return '=';
-  }
-  if (atual(p, "GREATER") || atual(p, "LESS")) {
-    char op = atual(p, "GREATER") ? '>' : '<';
+    strcpy(rel, "=");
+  } else if (atual(p, "GREATER") || atual(p, "LESS")) {
+    int maior = atual(p, "GREATER");
     p->token++;
     aceitar(p, "THAN");
+    int ou_igual = 0;
     if (atual(p, "OR") && igual(p->token + 1, "EQUAL")) {
       p->token += 2;
       aceitar(p, "TO");
+      ou_igual = 1;
     }
-    return op;
+    strcpy(rel, maior ? (ou_igual ? ">=" : ">") : (ou_igual ? "<=" : "<"));
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+static int eh_nome_condicao(const Parser *p, const char *nome_item) {
+  for (const ItemDados *it = p->programa->itens; it; it = it->proximo) {
+    if (it->nivel == 88 && !strcasecmp(it->nome, nome_item)) return 1;
   }
   return 0;
 }
 
-static Operando *operando_da_faixa(Parser *p, const TokenCobol *inicio,
-                                   const TokenCobol *fim);
+/* Sujeito e operador da ultima relacao, para condicoes abreviadas:
+   A = 1 OR 2  ->  A = 1 OR A = 2;   A > 1 AND < 5  ->  A > 1 AND A < 5. */
+typedef struct {
+  Expr *sujeito;
+  char rel[3];
+  int negado;
+} Abreviacao;
 
-/* Se saida != NULL, preenche a Condicao da AST, que so representa
-   "a op b" ou um nome de condicao (nivel 88): usa a primeira comparacao
-   simples, ou o nome quando a condicao comeca por um nome isolado. Testes
-   de classe, expressoes e subcondicoes entre parenteses nao entram. */
-static void condicao(Parser *p, Condicao *saida) {
-  int primeiro = 1;
-  do {
-    aceitar(p, "NOT");
-    const TokenCobol *inicio = p->token;
-    int composto = 0;
-    if (aceitar(p, "(")) {
-      condicao(p, NULL);
-      exigir(p, ")");
-      composto = 1;
-    } else {
-      expressao(p);
-    }
-    const TokenCobol *fim = p->token;
-    int is = aceitar(p, "IS");
-    int not = aceitar(p, "NOT");
-    char op = comparador(p);
-    if (op) {
-      const TokenCobol *inicio_dir = p->token;
-      expressao(p);
-      if (saida && !saida->esq && !composto) {
-        Operando *esq = operando_da_faixa(p, inicio, fim);
-        Operando *dir = operando_da_faixa(p, inicio_dir, p->token);
-        if (esq && dir) {
-          saida->esq = esq;
-          saida->op = op;
-          saida->dir = dir;
-        }
-      }
-    } else if (is || not) {
-      if (!aceitar(p, "NUMERIC") && !aceitar(p, "ALPHABETIC") &&
-          !aceitar(p, "POSITIVE") && !aceitar(p, "NEGATIVE") &&
-          !aceitar(p, "ZERO")) erro(p, "comparacao ou teste de classe");
-    } else if (saida && primeiro && !composto) {
-      Operando *nome_88 = operando_da_faixa(p, inicio, fim);
-      if (nome_88 && nome_88->tipo == OP_IDENT) {
-        saida->esq = nome_88;
-        saida->op = 0;
-        saida->dir = NULL;
-      }
-    }
-    primeiro = 0;
-  } while (aceitar(p, "AND") || aceitar(p, "OR"));
+static Cond *nova_relacao(Expr *esq, const char *rel, Expr *dir, int negado, Posicao pos) {
+  Cond *c = ast_nova_cond(CD_REL, pos);
+  c->esq = esq;
+  c->dir = dir;
+  snprintf(c->rel, sizeof c->rel, "%s", rel);
+  if (!negado) return c;
+  Cond *n = ast_nova_cond(CD_NAO, pos);
+  n->a = c;
+  return n;
 }
+
+static Cond *cond_ou(Parser *p, Abreviacao *ab);
+
+static const char *const classes[] = {
+  "NUMERIC", "ALPHABETIC", "ALPHABETIC-UPPER", "ALPHABETIC-LOWER", "POSITIVE",
+  "NEGATIVE"
+};
+
+static int classe_atual(const Parser *p, int is_ou_not) {
+  for (size_t i = 0; i < sizeof classes / sizeof *classes; i++) {
+    if (atual(p, classes[i])) return 1;
+  }
+  return is_ou_not && atual(p, "ZERO");
+}
+
+/* Completa a condicao que comeca com a expressao esq. */
+static Cond *relacao(Parser *p, Expr *esq, Abreviacao *ab, const TokenCobol *inicio) {
+  int is = aceitar(p, "IS");
+  int nao = aceitar(p, "NOT");
+  char rel[3];
+  if (comparador(p, rel)) {
+    Expr *dir = expressao(p);
+    ab->sujeito = esq;
+    strcpy(ab->rel, rel);
+    ab->negado = nao;
+    return nova_relacao(esq, rel, dir, nao, posicao(inicio));
+  }
+  if (classe_atual(p, is || nao)) {
+    Cond *c = ast_nova_cond(CD_CLASSE, posicao(inicio));
+    c->esq = esq;
+    snprintf(c->classe, sizeof c->classe, "%s", p->token->texto);
+    for (char *s = c->classe; *s; s++) *s = (char)toupper((unsigned char)*s);
+    p->token++;
+    if (!nao) return c;
+    Cond *n = ast_nova_cond(CD_NAO, c->pos);
+    n->a = c;
+    return n;
+  }
+  if (is || nao) erro(p, "comparacao ou teste de classe");
+  /* Operando isolado: nome de condicao (88) ou objeto de relacao abreviada. */
+  if (ab->sujeito && !(esq->tipo == EX_REF && eh_nome_condicao(p, esq->texto)))
+    return nova_relacao(ab->sujeito, ab->rel, esq, ab->negado, posicao(inicio));
+  Cond *c = ast_nova_cond(CD_NOME, posicao(inicio));
+  c->esq = esq;
+  return c;
+}
+
+static Cond *cond_primaria(Parser *p, Abreviacao *ab) {
+  const TokenCobol *inicio = p->token;
+  /* Relacao abreviada sem sujeito: A > 1 AND < 5 */
+  if (ab->sujeito && eh_comparador(p->token)) {
+    char rel[3];
+    comparador(p, rel);
+    Expr *dir = expressao(p);
+    return nova_relacao(ab->sujeito, rel, dir, 0, posicao(inicio));
+  }
+  if (atual(p, "(")) {
+    /* "(" abre uma subcondicao ou uma expressao aritmetica: (A + B) > C.
+       Tenta a subcondicao e recua se o que segue o ")" continuar uma
+       expressao ou relacao. */
+    p->token++;
+    Abreviacao interna = {0};
+    Cond *c = cond_ou(p, &interna);
+    if (atual(p, ")")) {
+      const TokenCobol *depois = p->token + 1;
+      int continua = eh_comparador(depois) || igual(depois, "IS") ||
+                     (igual(depois, "NOT") && eh_comparador(depois + 1)) ||
+                     depois->tipo == MAIS || depois->tipo == MENOS ||
+                     depois->tipo == MULTIPLICACAO || depois->tipo == DIVISAO ||
+                     depois->tipo == POTENCIA;
+      if (!continua) {
+        p->token++;
+        return c;
+      }
+    }
+    p->token = inicio;
+  }
+  Expr *esq = expressao(p);
+  return relacao(p, esq, ab, inicio);
+}
+
+static Cond *cond_nao(Parser *p, Abreviacao *ab) {
+  const TokenCobol *inicio = p->token;
+  if (atual(p, "NOT") && !eh_comparador(p->token + 1)) {
+    p->token++;
+    Cond *c = ast_nova_cond(CD_NAO, posicao(inicio));
+    c->a = cond_nao(p, ab);
+    return c;
+  }
+  return cond_primaria(p, ab);
+}
+
+static Cond *cond_e(Parser *p, Abreviacao *ab) {
+  Cond *a = cond_nao(p, ab);
+  while (atual(p, "AND")) {
+    const TokenCobol *t = p->token++;
+    Cond *c = ast_nova_cond(CD_E, posicao(t));
+    c->a = a;
+    c->b = cond_nao(p, ab);
+    a = c;
+  }
+  return a;
+}
+
+static Cond *cond_ou(Parser *p, Abreviacao *ab) {
+  Cond *a = cond_e(p, ab);
+  while (atual(p, "OR")) {
+    const TokenCobol *t = p->token++;
+    Cond *c = ast_nova_cond(CD_OU, posicao(t));
+    c->a = a;
+    c->b = cond_e(p, ab);
+    a = c;
+  }
+  return a;
+}
+
+static Cond *condicao(Parser *p) {
+  Abreviacao ab = {0};
+  return cond_ou(p, &ab);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ponte com a analise semantica                                       */
+/* ------------------------------------------------------------------ */
+
+static void verificar_expr(Comando *c, Expr *e) {
+  if (!c || !e) return;
+  Verificar *v = ast_alocar(sizeof *v);
+  v->expr = e;
+  AST_ANEXAR(c->verificar, v);
+}
+
+static void verificar_cond(Comando *c, Cond *cond) {
+  if (!c || !cond) return;
+  Verificar *v = ast_alocar(sizeof *v);
+  v->cond = cond;
+  AST_ANEXAR(c->verificar, v);
+}
+
+/* Operando simples para a semantica (literal, figurativa ou identificador);
+   NULL para expressoes, funcoes e LENGTH OF. */
+static Operando *operando_de_expr(const Expr *e) {
+  switch (e->tipo) {
+    case EX_NUM:
+      return ast_novo_operando(OP_NUM_LIT, e->texto, e->pos);
+    case EX_STR: {
+      size_t n = strlen(e->texto);
+      char *texto = ast_alocar(n + 3);
+      texto[0] = '"';
+      memcpy(texto + 1, e->texto, n);
+      texto[n + 1] = '"';
+      Operando *op = ast_novo_operando(OP_STR_LIT, texto, e->pos);
+      free(texto);
+      return op;
+    }
+    case EX_FIG:
+      switch (e->figurativa) {
+        case FIG_ZERO: return ast_novo_operando(OP_NUM_LIT, "0", e->pos);
+        case FIG_ESPACO: return ast_novo_operando(OP_STR_LIT, "\" \"", e->pos);
+        case FIG_ASPAS: return ast_novo_operando(OP_STR_LIT, "'\"'", e->pos);
+        default: return ast_novo_operando(OP_STR_LIT, "\"\"", e->pos); /* sem tamanho */
+      }
+    case EX_REF: {
+      if (e->tamanho_de) return NULL;
+      Operando *op = ast_novo_operando(OP_IDENT, e->texto, e->pos);
+      op->qualificadores = e->qualificadores;
+      return op;
+    }
+    default:
+      return NULL;
+  }
+}
+
+/* Entrega e a semantica: como Operando na lista (se simples) ou, se nao,
+   em "verificar". Subscritos e referencia parcial vao para "verificar". */
+static void para_semantica(Comando *c, Expr *e, Operando **lista) {
+  Operando *op = lista ? operando_de_expr(e) : NULL;
+  if (!op) {
+    verificar_expr(c, e);
+    return;
+  }
+  AST_ANEXAR(*lista, op);
+  for (Expr *i = e->indices; i; i = i->proximo) verificar_expr(c, i);
+  verificar_expr(c, e->ref_inicio);
+  verificar_expr(c, e->ref_tamanho);
+}
+
+/* Folhas de uma expressao aritmetica para a semantica (COMPUTE). */
+static void operandos_da_expressao(Comando *c, Expr *e) {
+  if (!e) return;
+  if (e->tipo == EX_BIN) {
+    operandos_da_expressao(c, e->esq);
+    operandos_da_expressao(c, e->dir);
+  } else if (e->tipo == EX_NEG) {
+    operandos_da_expressao(c, e->esq);
+  } else {
+    para_semantica(c, e, &c->operandos);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Comandos                                                            */
+/* ------------------------------------------------------------------ */
 
 static int rotulo(const TokenCobol *t) {
   return nome_paragrafo(t) &&
@@ -390,128 +687,50 @@ static int inicia_operando(const Parser *p) {
          atual(p, "FUNCTION") || atual(p, "ALL");
 }
 
-/* operando()/referencia() que tambem devolvem o no da AST (NULL quando o
-   operando nao cabe nela, como FUNCTION X(...) ou uma expressao). */
-static Operando *operando_ast(Parser *p) {
-  const TokenCobol *inicio = p->token;
-  operando(p);
-  return operando_da_faixa(p, inicio, p->token);
+static int continua_referencias(const Parser *p) {
+  return (p->token->tipo == IDENTIFICADOR &&
+          !(p->token->coluna <= 11 && rotulo(p->token))) ||
+         atual(p, ",") || atual(p, ";");
 }
 
-static Operando *referencia_ast(Parser *p) {
-  const TokenCobol *inicio = p->token;
-  referencia(p);
-  return operando_da_faixa(p, inicio, p->token);
-}
-
-static void anexar_operando(Operando **lista, Operando *op) {
-  if (lista && op) AST_ANEXAR(*lista, op);
-}
-
-static void operandos(Parser *p, Operando **lista) {
+/* Lista de operandos (DISPLAY, STRING...): devolvida encadeada. */
+static Expr *operandos(Parser *p) {
   if (!inicia_operando(p)) erro(p, "identificador ou literal");
-  anexar_operando(lista, operando_ast(p));
+  Expr *lista = NULL;
+  AST_ANEXAR(lista, operando(p));
   while (inicia_operando(p) || atual(p, ",") || atual(p, ";")) {
     if (!aceitar(p, ",")) aceitar(p, ";");
-    anexar_operando(lista, operando_ast(p));
+    AST_ANEXAR(lista, operando(p));
   }
+  return lista;
 }
 
-static void referencias(Parser *p, Operando **lista) {
-  anexar_operando(lista, referencia_ast(p));
-  while ((p->token->tipo == IDENTIFICADOR &&
-          !(p->token->coluna <= 11 && rotulo(p->token))) ||
-         atual(p, ",") || atual(p, ";")) {
+/* Lista de referencias com ROUNDED opcional depois de cada uma. */
+static Expr *referencias(Parser *p, int com_rounded) {
+  Expr *lista = NULL;
+  do {
     if (!aceitar(p, ",")) aceitar(p, ";");
-    anexar_operando(lista, referencia_ast(p));
-  }
+    Expr *e = referencia(p);
+    if (com_rounded && aceitar(p, "ROUNDED")) e->arredondar = 1;
+    AST_ANEXAR(lista, e);
+  } while (continua_referencias(p));
+  return lista;
 }
 
-static Posicao posicao(const TokenCobol *t) {
-  Posicao pos = {t->linha, t->coluna};
-  return pos;
-}
-
-/* Cria o comando e o anexa a lista corrente (paragrafo, THEN ou ELSE). */
+/* Cria o comando e o anexa a lista corrente (paragrafo, THEN, ELSE, corpo). */
 static Comando *novo_comando(Parser *p, TipoComando tipo, const TokenCobol *verbo) {
   Comando *c = ast_novo_comando(tipo, posicao(verbo));
+  c->sentenca = p->sentenca;
   if (p->comandos) AST_ANEXAR(*p->comandos, c);
   return c;
 }
 
-/* Um comando de arquivo por nome: OPEN INPUT A B gera OPEN A e OPEN B. */
-static void comandos_de_arquivo(Parser *p, TipoComando tipo, const Operando *arquivos) {
-  for (const Operando *a = arquivos; a; a = a->proximo) {
-    Comando *c = ast_novo_comando(tipo, a->pos);
-    ast_copiar_nome(c->arquivo, a->texto);
-    if (p->comandos) AST_ANEXAR(*p->comandos, c);
-  }
-}
-
-/* WRITE recebe o registro; a AST (e a regra 4) usa o arquivo do FD. */
+/* WRITE/REWRITE recebem o registro; a AST (e a regra 4) usa o arquivo. */
 static const char *arquivo_do_registro(const Parser *p, const char *registro) {
   for (int i = 0; i < p->n_registros; i++) {
     if (!strcasecmp(p->registros[i].registro, registro)) return p->registros[i].arquivo;
   }
   return registro;
-}
-
-/* Converte os tokens [inicio, fim) de um operando ja validado em no da AST.
-   Cabem: literal (com ALL opcional), constante figurativa e identificador
-   com qualificadores OF/IN, subscritos e referencia parcial (ignorados).
-   Expressoes, sinais e FUNCTION devolvem NULL. */
-static Operando *operando_da_faixa(Parser *p, const TokenCobol *inicio,
-                                   const TokenCobol *fim) {
-  if (inicio < fim && igual(inicio, "ALL")) inicio++;
-  if (inicio >= fim) return NULL;
-  const TokenCobol *t = inicio;
-  Posicao pos = posicao(t);
-  long n = fim - inicio;
-
-  if (t->tipo == NUMERICO) {
-    if (n == 1) return ast_novo_operando(OP_NUM_LIT, t->texto, pos);
-    /* 5,37 com DECIMAL-POINT IS COMMA: normaliza para 5.37 */
-    if (n == 3 && igual(t + 1, ",") && t[2].tipo == NUMERICO) {
-      char texto[80];
-      snprintf(texto, sizeof texto, "%s.%s", t->texto, t[2].texto);
-      return ast_novo_operando(OP_NUM_LIT, texto, pos);
-    }
-    return NULL;
-  }
-  if (n == 1 && t->tipo == STRING) return ast_novo_operando(OP_STR_LIT, t->texto, pos);
-  if (n == 1 && (igual(t, "ZERO") || igual(t, "ZEROS") || igual(t, "ZEROES")))
-    return ast_novo_operando(OP_NUM_LIT, "0", pos);
-  if (n == 1 && (igual(t, "SPACE") || igual(t, "SPACES")))
-    return ast_novo_operando(OP_STR_LIT, "\" \"", pos);
-  if (n == 1 && (igual(t, "QUOTE") || igual(t, "QUOTES")))
-    return ast_novo_operando(OP_STR_LIT, "'\"'", pos);
-  if (n == 1 && (igual(t, "HIGH-VALUE") || igual(t, "HIGH-VALUES") ||
-                 igual(t, "LOW-VALUE") || igual(t, "LOW-VALUES") ||
-                 igual(t, "NULL") || igual(t, "NULLS")))
-    return ast_novo_operando(OP_STR_LIT, "\"\"", pos); /* sem tamanho fixo */
-  if (t->tipo != IDENTIFICADOR) return NULL;
-  /* LENGTH OF X e ADDRESS OF X sao registradores especiais, nao variaveis. */
-  if ((igual(t, "LENGTH") || igual(t, "ADDRESS")) && n > 1 && igual(t + 1, "OF"))
-    return NULL;
-
-  Operando *op = ast_novo_operando(OP_IDENT, t->texto, pos);
-  for (t++; t < fim; t++) {
-    if (igual(t, "(")) {
-      int profundidade = 1;
-      while (++t < fim && profundidade) {
-        if (igual(t, "(")) profundidade++;
-        else if (igual(t, ")")) profundidade--;
-      }
-      t--;
-    } else if ((igual(t, "OF") || igual(t, "IN")) && t + 1 < fim) {
-      t++;
-      AST_ANEXAR(op->qualificadores, ast_novo_qualificador(t->texto));
-    } else {
-      return NULL; /* por exemplo, A + 1 */
-    }
-  }
-  (void)p;
-  return op;
 }
 
 static void instrucao(Parser *p);
@@ -534,10 +753,17 @@ static void bloco(Parser *p) {
   do instrucao(p); while (inicio_instrucao(p));
 }
 
-static void perform(Parser *p, const TokenCobol *verbo) {
+/* Le um bloco de instrucoes para a lista indicada. */
+static void bloco_em(Parser *p, Comando **lista) {
+  Comando **anterior = p->comandos;
+  p->comandos = lista;
+  bloco(p);
+  p->comandos = anterior;
+}
+
+static void perform(Parser *p, Comando *c) {
   int externo = nome_paragrafo(p->token) && !igual(p->token + 1, "TIMES");
   if (externo) {
-    Comando *c = novo_comando(p, CMD_PERFORM, verbo);
     ast_copiar_nome(c->alvo, p->token->texto);
     destino(p);
     if (aceitar(p, "THRU") || aceitar(p, "THROUGH")) {
@@ -545,37 +771,54 @@ static void perform(Parser *p, const TokenCobol *verbo) {
       destino(p);
     }
   }
+  c->em_linha = !externo;
   if (aceitar(p, "WITH")) {
     exigir(p, "TEST");
-    if (!aceitar(p, "BEFORE")) exigir(p, "AFTER");
+    if (aceitar(p, "AFTER")) c->teste_depois = 1;
+    else exigir(p, "BEFORE");
   }
   if (aceitar(p, "VARYING")) {
     do {
-      referencia(p);
+      Variacao *v = ast_alocar(sizeof *v);
+      v->var = referencia(p);
       exigir(p, "FROM");
-      operando(p);
+      v->de = operando(p);
       exigir(p, "BY");
-      operando(p);
+      v->passo = operando(p);
       exigir(p, "UNTIL");
-      condicao(p, NULL);
+      v->ate = condicao(p);
+      verificar_expr(c, v->var);
+      verificar_expr(c, v->de);
+      verificar_expr(c, v->passo);
+      verificar_cond(c, v->ate);
+      AST_ANEXAR(c->variacoes, v);
     } while (aceitar(p, "AFTER"));
   } else if (aceitar(p, "UNTIL")) {
-    condicao(p, NULL);
+    c->condicao = condicao(p);
+    verificar_cond(c, c->condicao);
   } else if ((p->token->tipo == NUMERICO || p->token->tipo == IDENTIFICADOR) &&
              igual(p->token + 1, "TIMES")) {
-    p->token += 2;
+    c->expr = operando(p);
+    exigir(p, "TIMES");
+    verificar_expr(c, c->expr);
   }
   if (!externo) {
-    bloco(p);
+    bloco_em(p, &c->corpo);
     exigir(p, "END-PERFORM");
   }
 }
 
-static void tratamento_tamanho(Parser *p);
-
-/* Junta a lista b ao fim de a. */
-static void juntar(Operando **a, Operando *b) {
-  if (b) AST_ANEXAR(*a, b);
+/* [NOT] ON SIZE ERROR das instrucoes aritmeticas. */
+static void tratamento_tamanho(Parser *p, Comando *c) {
+  while (atual(p, "SIZE") || (atual(p, "ON") && igual(p->token + 1, "SIZE")) ||
+         (atual(p, "NOT") && (igual(p->token + 1, "ON") ||
+                              igual(p->token + 1, "SIZE")))) {
+    int nao = aceitar(p, "NOT");
+    aceitar(p, "ON");
+    exigir(p, "SIZE");
+    exigir(p, "ERROR");
+    bloco_em(p, nao ? &c->corpo_nao : &c->corpo);
+  }
 }
 
 static TipoComando comando_aritmetico(const char *verbo) {
@@ -585,178 +828,166 @@ static TipoComando comando_aritmetico(const char *verbo) {
   return CMD_DIVIDE;
 }
 
-/* ADD/SUBTRACT/MULTIPLY/DIVIDE. Na AST, "operandos" sao os valores lidos e
-   "destino" os itens que recebem o resultado:
-     ADD a b TO c d          operandos a b      destino c d
-     ADD a TO b GIVING c     operandos a b      destino c (com GIVING)
-     MULTIPLY a BY b         operandos a        destino b
-     DIVIDE a INTO b         operandos a        destino b
-     DIVIDE a BY b GIVING c REMAINDER r   operandos a b   destino c r */
-static void aritmetica(Parser *p, const char *verbo, const TokenCobol *inicio) {
+/* ADD/SUBTRACT/MULTIPLY/DIVIDE.
+     lidos: valores da primeira lista (somados em ADD e SUBTRACT)
+     expr:  com GIVING, a segunda lista (TO/FROM/BY/INTO ...), so lida
+     alvos: itens que recebem o resultado; resto: REMAINDER
+     opcao: DIVIDE INTO (1) ou BY (2); CORRESPONDING (3)
+   Para a semantica: operandos = valores lidos; destino = alvos e resto. */
+static void aritmetica(Parser *p, Comando *c, const char *verbo) {
   const char *preposicao = "BY";
   if (!strcasecmp(verbo, "ADD")) preposicao = "TO";
   if (!strcasecmp(verbo, "SUBTRACT")) preposicao = "FROM";
-  Operando *primeira = NULL, *segunda = NULL, *resultado = NULL;
-  int correspondente = 0;
   if (!strcasecmp(verbo, "DIVIDE")) {
-    anexar_operando(&primeira, operando_ast(p));
-    if (!aceitar(p, "INTO")) exigir(p, "BY");
+    c->lidos = operando(p);
+    c->opcao = aceitar(p, "INTO") ? 1 : (exigir(p, "BY"), 2);
   } else {
-    correspondente = aceitar(p, "CORRESPONDING");
-    operandos(p, &primeira);
+    if (aceitar(p, "CORRESPONDING")) c->opcao = 3;
+    c->lidos = operandos(p);
     /* ADD A B GIVING C: no COBOL-85 o TO e opcional na forma GIVING. */
     if (strcasecmp(verbo, "ADD") || !atual(p, "GIVING")) exigir(p, preposicao);
   }
+  Expr *segunda = NULL;
   if (!atual(p, "GIVING")) {
-    anexar_operando(&segunda, operando_ast(p));
-    aceitar(p, "ROUNDED");
+    Expr *e = operando(p);
+    if (aceitar(p, "ROUNDED")) e->arredondar = 1;
+    AST_ANEXAR(segunda, e);
     while (p->token->tipo == IDENTIFICADOR &&
            !(p->token->coluna <= 11 && rotulo(p->token))) {
-      anexar_operando(&segunda, referencia_ast(p));
-      aceitar(p, "ROUNDED");
+      e = referencia(p);
+      if (aceitar(p, "ROUNDED")) e->arredondar = 1;
+      AST_ANEXAR(segunda, e);
     }
   }
-  int giving = aceitar(p, "GIVING");
-  if (giving) {
+  c->com_giving = aceitar(p, "GIVING");
+  if (c->com_giving) {
+    c->expr = segunda;
     do {
-      anexar_operando(&resultado, referencia_ast(p));
-      aceitar(p, "ROUNDED");
-    } while (p->token->tipo == IDENTIFICADOR);
+      Expr *e = referencia(p);
+      if (aceitar(p, "ROUNDED")) e->arredondar = 1;
+      AST_ANEXAR(c->alvos, e);
+    } while (p->token->tipo == IDENTIFICADOR &&
+             !(p->token->coluna <= 11 && rotulo(p->token)));
+  } else {
+    c->alvos = segunda;
   }
-  if (aceitar(p, "REMAINDER")) anexar_operando(&resultado, referencia_ast(p));
+  if (aceitar(p, "REMAINDER")) c->resto = referencia(p);
 
-  /* CORRESPONDING opera sobre grupos, campo a campo: fica fora da AST.
-     O comando entra antes do ON SIZE ERROR, que vem depois no fonte. */
-  if (!correspondente) {
-    Comando *c = novo_comando(p, comando_aritmetico(verbo), inicio);
-    c->com_giving = giving;
-    c->operandos = primeira;
-    if (giving) {
-      juntar(&c->operandos, segunda);
-      c->destino = resultado;
-    } else {
-      c->destino = segunda;
-    }
+  for (Expr *e = c->lidos; e; e = e->proximo) para_semantica(c, e, &c->operandos);
+  for (Expr *e = c->expr; e; e = e->proximo) para_semantica(c, e, &c->operandos);
+  for (Expr *e = c->alvos; e; e = e->proximo) para_semantica(c, e, &c->destino);
+  if (c->resto) para_semantica(c, c->resto, &c->destino);
+  if (c->opcao == 3) {
+    /* CORRESPONDING opera sobre grupos, campo a campo: sem verificacao de
+       tipos (os operandos sao grupos). */
+    c->operandos = NULL;
+    c->destino = NULL;
+    for (Expr *e = c->lidos; e; e = e->proximo) verificar_expr(c, e);
+    for (Expr *e = c->alvos; e; e = e->proximo) verificar_expr(c, e);
+    c->tipo = CMD_NAO_SUPORTADO;
+    snprintf(c->texto, sizeof c->texto, "%s CORRESPONDING", verbo);
   }
-  tratamento_tamanho(p);
+  tratamento_tamanho(p, c);
   char fim[32];
   snprintf(fim, sizeof fim, "END-%s", verbo);
   aceitar(p, fim);
 }
 
-/* Variaveis e literais de uma expressao aritmetica [inicio, fim), para a
-   AST. Chamadas de FUNCTION (com argumentos) e LENGTH OF ficam de fora. */
-static void operandos_da_expressao(Parser *p, const TokenCobol *inicio,
-                                   const TokenCobol *fim, Operando **lista) {
-  const TokenCobol *t = inicio;
-  while (t < fim) {
-    if (igual(t, "FUNCTION") || ((igual(t, "LENGTH") || igual(t, "ADDRESS")) &&
-                                 t + 1 < fim && igual(t + 1, "OF"))) {
-      t += igual(t, "FUNCTION") ? 2 : 3; /* FUNCTION nome / LENGTH OF nome */
-      while (t < fim && igual(t, "(")) { /* argumentos e referencia parcial */
-        int profundidade = 0;
-        do {
-          if (igual(t, "(")) profundidade++;
-          else if (igual(t, ")")) profundidade--;
-          t++;
-        } while (t < fim && profundidade);
-      }
-    } else if (t->tipo == IDENTIFICADOR) {
-      const TokenCobol *nome_ini = t++;
-      for (;;) {
-        if (t + 1 < fim && (igual(t, "OF") || igual(t, "IN"))) {
-          t += 2;
-        } else if (t < fim && igual(t, "(")) {
-          int profundidade = 0;
-          do {
-            if (igual(t, "(")) profundidade++;
-            else if (igual(t, ")")) profundidade--;
-            t++;
-          } while (t < fim && profundidade);
-        } else {
-          break;
-        }
-      }
-      anexar_operando(lista, operando_da_faixa(p, nome_ini, t));
-    } else if (t->tipo == NUMERICO || t->tipo == STRING || igual(t, "ZERO") ||
-               igual(t, "ZEROS") || igual(t, "ZEROES") || igual(t, "SPACE") ||
-               igual(t, "SPACES")) {
-      anexar_operando(lista, operando_da_faixa(p, t, t + 1));
-      t++;
-    } else {
-      t++; /* operadores, parenteses, sinais */
-    }
-  }
-}
-
-/* [NOT] ON SIZE ERROR das instrucoes aritmeticas. */
-static void tratamento_tamanho(Parser *p) {
-  while (atual(p, "SIZE") || (atual(p, "ON") && igual(p->token + 1, "SIZE")) ||
-         (atual(p, "NOT") && (igual(p->token + 1, "ON") ||
-                              igual(p->token + 1, "SIZE")))) {
-    aceitar(p, "NOT");
-    aceitar(p, "ON");
-    exigir(p, "SIZE");
-    exigir(p, "ERROR");
-    bloco(p);
-  }
-}
-
-static void tratamento_arquivo(Parser *p) {
-  while (atual(p, "AT") || atual(p, "INVALID") ||
-         (atual(p, "NOT") && (igual(p->token + 1, "AT") ||
+/* AT END / NOT AT END / INVALID KEY / NOT INVALID KEY */
+static void tratamento_arquivo(Parser *p, Comando *c) {
+  while (atual(p, "AT") || atual(p, "INVALID") || atual(p, "END") ||
+         (atual(p, "NOT") && (igual(p->token + 1, "AT") || igual(p->token + 1, "END") ||
                               igual(p->token + 1, "INVALID")))) {
-    aceitar(p, "NOT");
-    if (aceitar(p, "AT")) {
+    int nao = aceitar(p, "NOT");
+    if (aceitar(p, "AT") || atual(p, "END")) {
       exigir(p, "END");
     } else {
       exigir(p, "INVALID");
       aceitar(p, "KEY");
     }
-    bloco(p);
+    bloco_em(p, nao ? &c->corpo_nao : &c->corpo);
   }
 }
 
-static void inspect(Parser *p) {
-  operando(p);
+/* [NOT] ON OVERFLOW de STRING e UNSTRING. */
+static void tratamento_estouro(Parser *p, Comando *c) {
+  while (atual(p, "ON") || atual(p, "OVERFLOW") ||
+         (atual(p, "NOT") && (igual(p->token + 1, "ON") ||
+                              igual(p->token + 1, "OVERFLOW")))) {
+    int nao = aceitar(p, "NOT");
+    aceitar(p, "ON");
+    exigir(p, "OVERFLOW");
+    bloco_em(p, nao ? &c->corpo_nao : &c->corpo);
+  }
+}
+
+/* BEFORE|AFTER INITIAL valor (INSPECT) */
+static void limite_inspect(Parser *p, int *limite, Expr **valor, Comando *c) {
+  if (atual(p, "BEFORE") || atual(p, "AFTER")) {
+    *limite = atual(p, "BEFORE") ? 1 : 2;
+    p->token++;
+    aceitar(p, "INITIAL");
+    *valor = operando(p);
+    verificar_expr(c, *valor);
+  }
+}
+
+static void inspect(Parser *p, Comando *c) {
+  c->expr = operando(p);
+  verificar_expr(c, c->expr);
   if (aceitar(p, "CONVERTING")) {
-    operando(p);
+    c->conversao_de = operando(p);
     exigir(p, "TO");
-    operando(p);
+    c->conversao_para = operando(p);
+    verificar_expr(c, c->conversao_de);
+    verificar_expr(c, c->conversao_para);
+    limite_inspect(p, &c->conversao_limite, &c->conversao_limite_valor, c);
     return;
   }
   if (aceitar(p, "TALLYING")) {
-    referencia(p);
-    exigir(p, "FOR");
     do {
-      if (!aceitar(p, "CHARACTERS")) {
-        if (!aceitar(p, "ALL")) exigir(p, "LEADING");
-        operando(p);
-      }
-      if (aceitar(p, "BEFORE") || aceitar(p, "AFTER")) {
-        aceitar(p, "INITIAL");
-        operando(p);
-      }
-    } while (atual(p, "ALL") || atual(p, "LEADING") || atual(p, "CHARACTERS"));
+      Expr *contador = referencia(p);
+      verificar_expr(c, contador);
+      exigir(p, "FOR");
+      do {
+        ItemInspect *it = ast_alocar(sizeof *it);
+        it->contador = contador;
+        if (aceitar(p, "CHARACTERS")) {
+          it->tipo = INS_CARACTERES;
+        } else {
+          if (aceitar(p, "ALL")) it->tipo = INS_TODOS;
+          else exigir(p, "LEADING"), it->tipo = INS_INICIAIS;
+          it->valor = operando(p);
+          verificar_expr(c, it->valor);
+        }
+        limite_inspect(p, &it->limite, &it->limite_valor, c);
+        AST_ANEXAR(c->inspecoes, it);
+      } while (atual(p, "ALL") || atual(p, "LEADING") || atual(p, "CHARACTERS"));
+    } while (p->token->tipo == IDENTIFICADOR && igual(p->token + 1, "FOR"));
     if (!atual(p, "REPLACING")) return;
   }
   exigir(p, "REPLACING");
   do {
-    if (!aceitar(p, "CHARACTERS")) {
-      if (!aceitar(p, "ALL") && !aceitar(p, "LEADING")) exigir(p, "FIRST");
-      operando(p);
+    ItemInspect *it = ast_alocar(sizeof *it);
+    if (aceitar(p, "CHARACTERS")) {
+      it->tipo = INS_CARACTERES;
+    } else {
+      if (aceitar(p, "ALL")) it->tipo = INS_TODOS;
+      else if (aceitar(p, "LEADING")) it->tipo = INS_INICIAIS;
+      else exigir(p, "FIRST"), it->tipo = INS_PRIMEIRO;
+      it->valor = operando(p);
+      verificar_expr(c, it->valor);
     }
     exigir(p, "BY");
-    operando(p);
-    if (aceitar(p, "BEFORE") || aceitar(p, "AFTER")) {
-      aceitar(p, "INITIAL");
-      operando(p);
-    }
+    it->por = operando(p);
+    verificar_expr(c, it->por);
+    limite_inspect(p, &it->limite, &it->limite_valor, c);
+    AST_ANEXAR(c->inspecoes, it);
   } while (atual(p, "ALL") || atual(p, "LEADING") ||
            atual(p, "FIRST") || atual(p, "CHARACTERS"));
 }
 
-/* Extensao do GnuCOBOL para tela: AT LINE n COLUMN m, ou AT nnnn. */
+/* Extensao do GnuCOBOL para tela: AT LINE n COLUMN m, ou AT nnnn (ignorada). */
 static void posicao_tela(Parser *p) {
   if (!aceitar(p, "AT")) return;
   if (!atual(p, "LINE") && !atual(p, "COLUMN") && !atual(p, "COL")) {
@@ -769,57 +1000,118 @@ static void posicao_tela(Parser *p) {
   }
 }
 
+/* EVALUATE: sujeito (ou objeto de WHEN quando "quando" != 0). */
+static Objeto *objeto_evaluate(Parser *p, int quando) {
+  Objeto *o = ast_alocar(sizeof *o);
+  if (quando && aceitar(p, "ANY")) {
+    o->tipo = OBJ_QUALQUER;
+    return o;
+  }
+  if (aceitar(p, "TRUE")) {
+    o->tipo = OBJ_VERDADE;
+    return o;
+  }
+  if (aceitar(p, "FALSE")) {
+    o->tipo = OBJ_FALSO;
+    return o;
+  }
+  Cond *c = condicao(p);
+  if (c->tipo == CD_NAO && c->a->tipo == CD_NOME && quando) {
+    o->negado = 1;
+    c = c->a;
+  }
+  if (c->tipo == CD_NOME) {
+    o->tipo = OBJ_VALOR;
+    o->de = c->esq;
+    if (quando && (aceitar(p, "THRU") || aceitar(p, "THROUGH"))) o->ate = expressao(p);
+  } else {
+    o->tipo = OBJ_COND;
+    o->cond = c;
+  }
+  return o;
+}
+
+static void verificar_objeto(Comando *c, const Objeto *o) {
+  verificar_expr(c, o->de);
+  verificar_expr(c, o->ate);
+  verificar_cond(c, o->cond);
+}
+
+static void evaluate(Parser *p, Comando *c) {
+  do {
+    Objeto *o = objeto_evaluate(p, 0);
+    verificar_objeto(c, o);
+    AST_ANEXAR(c->sujeitos, o);
+  } while (aceitar(p, "ALSO"));
+  exigir(p, "WHEN");
+  do {
+    Quando *q = ast_alocar(sizeof *q);
+    if (aceitar(p, "OTHER")) {
+      q->outro = 1;
+    } else {
+      do {
+        Objeto *o = objeto_evaluate(p, 1);
+        verificar_objeto(c, o);
+        AST_ANEXAR(q->objetos, o);
+      } while (aceitar(p, "ALSO"));
+    }
+    AST_ANEXAR(c->quandos, q);
+    if (!atual(p, "WHEN")) bloco_em(p, &q->comandos);
+  } while (aceitar(p, "WHEN"));
+  aceitar(p, "END-EVALUATE");
+}
+
 static void instrucao(Parser *p) {
   const TokenCobol *inicio = p->token;
   const char *verbo = p->token->texto;
   if (aceitar(p, "DISPLAY")) {
-    Operando *lista = NULL;
-    operandos(p, &lista);
-    if (lista) novo_comando(p, CMD_DISPLAY, inicio)->operandos = lista;
+    Comando *c = novo_comando(p, CMD_DISPLAY, inicio);
+    c->lidos = operandos(p);
+    for (Expr *e = c->lidos; e; e = e->proximo) para_semantica(c, e, &c->operandos);
     posicao_tela(p);
     if (aceitar(p, "UPON")) nome(p);
     if (aceitar(p, "WITH") || atual(p, "NO")) {
       exigir(p, "NO");
       exigir(p, "ADVANCING");
+      c->opcao = 1;
     }
   } else if (aceitar(p, "ACCEPT")) {
-    Operando *alvo = referencia_ast(p);
-    if (alvo) novo_comando(p, CMD_ACCEPT, inicio)->destino = alvo;
+    Comando *c = novo_comando(p, CMD_ACCEPT, inicio);
+    c->expr = referencia(p);
+    para_semantica(c, c->expr, &c->destino);
     posicao_tela(p);
     if (aceitar(p, "FROM")) {
+      const TokenCobol *origem = p->token;
       nome(p);
-      if (atual(p, "YYYYMMDD") || atual(p, "YYYYDDD")) p->token++;
+      int longo = atual(p, "YYYYMMDD") || atual(p, "YYYYDDD");
+      if (longo) p->token++;
+      if (igual(origem, "DATE")) c->opcao = longo ? ACEITAR_DATA_LONGA : ACEITAR_DATA;
+      else if (igual(origem, "DAY")) c->opcao = longo ? ACEITAR_DIA_LONGO : ACEITAR_DIA;
+      else if (igual(origem, "TIME")) c->opcao = ACEITAR_HORA;
+      else if (igual(origem, "DAY-OF-WEEK")) c->opcao = ACEITAR_DIA_DA_SEMANA;
     }
   } else if (aceitar(p, "MOVE")) {
-    aceitar(p, "CORRESPONDING");
-    Operando *origem = operando_ast(p);
+    Comando *c = novo_comando(p, CMD_MOVE, inicio);
+    if (aceitar(p, "CORRESPONDING")) c->opcao = 1;
+    c->expr = operando(p);
+    para_semantica(c, c->expr, &c->origem);
     exigir(p, "TO");
-    Operando *destinos = NULL;
-    referencias(p, &destinos);
-    if (origem && destinos) {
-      Comando *c = novo_comando(p, CMD_MOVE, inicio);
-      c->origem = origem;
-      c->destino = destinos;
+    c->alvos = referencias(p, 0);
+    for (Expr *e = c->alvos; e; e = e->proximo) para_semantica(c, e, &c->destino);
+    if (c->opcao == 1) {
+      c->tipo = CMD_NAO_SUPORTADO;
+      snprintf(c->texto, sizeof c->texto, "MOVE CORRESPONDING");
+      c->origem = c->destino = NULL;
+      verificar_expr(c, c->expr);
+      for (Expr *e = c->alvos; e; e = e->proximo) verificar_expr(c, e);
     }
   } else if (aceitar(p, "IF")) {
-    Condicao cond = {0};
-    condicao(p, &cond);
+    Comando *c = novo_comando(p, CMD_IF, inicio);
+    c->condicao = condicao(p);
+    verificar_cond(c, c->condicao);
     aceitar(p, "THEN");
-    /* Sem condicao representavel, os comandos internos vao para a lista
-       corrente: continuam verificados, sem o no IF. */
-    Comando **lista = p->comandos;
-    Comando *c = NULL;
-    if (cond.esq) {
-      c = novo_comando(p, CMD_IF, inicio);
-      c->cond = cond;
-      p->comandos = &c->entao;
-    }
-    bloco(p);
-    if (aceitar(p, "ELSE")) {
-      if (c) p->comandos = &c->senao;
-      bloco(p);
-    }
-    p->comandos = lista;
+    bloco_em(p, &c->entao);
+    if (aceitar(p, "ELSE")) bloco_em(p, &c->senao);
     /* Sem END-IF, o IF termina no ponto ou no terminador da instrucao que
        o contem (por exemplo END-PERFORM); quem chamou valida o que segue. */
     aceitar(p, "END-IF");
@@ -827,184 +1119,242 @@ static void instrucao(Parser *p) {
     exigir(p, "RUN");
     novo_comando(p, CMD_STOP_RUN, inicio);
   } else if (aceitar(p, "PERFORM")) {
-    perform(p, inicio);
+    perform(p, novo_comando(p, CMD_PERFORM, inicio));
   } else if (aceitar(p, "GO")) {
     aceitar(p, "TO");
     ast_copiar_nome(novo_comando(p, CMD_GOTO, inicio)->alvo, p->token->texto);
     destino(p);
   } else if (aceitar(p, "ADD") || aceitar(p, "SUBTRACT") ||
              aceitar(p, "MULTIPLY") || aceitar(p, "DIVIDE")) {
-    aritmetica(p, verbo, inicio);
+    aritmetica(p, novo_comando(p, comando_aritmetico(verbo), inicio), verbo);
   } else if (aceitar(p, "COMPUTE")) {
-    Operando *destinos = NULL;
-    do {
-      anexar_operando(&destinos, referencia_ast(p));
-      aceitar(p, "ROUNDED");
-    } while (p->token->tipo == IDENTIFICADOR);
-    if (!aceitar(p, "=")) exigir(p, "EQUAL");
-    const TokenCobol *inicio_expr = p->token;
-    expressao(p);
     Comando *c = novo_comando(p, CMD_COMPUTE, inicio);
-    c->destino = destinos;
-    operandos_da_expressao(p, inicio_expr, p->token, &c->operandos);
-    tratamento_tamanho(p);
+    c->alvos = referencias(p, 1);
+    for (Expr *e = c->alvos; e; e = e->proximo) para_semantica(c, e, &c->destino);
+    if (!aceitar(p, "=")) exigir(p, "EQUAL");
+    c->expr = expressao(p);
+    operandos_da_expressao(c, c->expr);
+    tratamento_tamanho(p, c);
     aceitar(p, "END-COMPUTE");
   } else if (aceitar(p, "OPEN")) {
     do {
-      if (!aceitar(p, "INPUT") && !aceitar(p, "OUTPUT") &&
-          !aceitar(p, "I-O") && !aceitar(p, "EXTEND")) erro(p, "modo de abertura");
-      Operando *arquivos = NULL;
-      referencias(p, &arquivos);
-      comandos_de_arquivo(p, CMD_OPEN, arquivos);
+      int modo;
+      if (aceitar(p, "INPUT")) modo = ABRIR_ENTRADA;
+      else if (aceitar(p, "OUTPUT")) modo = ABRIR_SAIDA;
+      else if (aceitar(p, "I-O")) modo = ABRIR_ES;
+      else if (aceitar(p, "EXTEND")) modo = ABRIR_EXTENSAO;
+      else erro(p, "modo de abertura");
+      /* Um comando por arquivo: OPEN INPUT A B gera OPEN A e OPEN B. */
+      for (Expr *e = referencias(p, 0); e; e = e->proximo) {
+        Comando *c = novo_comando(p, CMD_OPEN, inicio);
+        c->pos = e->pos;
+        c->opcao = modo;
+        ast_copiar_nome(c->arquivo, e->texto);
+      }
     } while (atual(p, "INPUT") || atual(p, "OUTPUT") ||
              atual(p, "I-O") || atual(p, "EXTEND"));
   } else if (aceitar(p, "CLOSE")) {
-    Operando *arquivos = NULL;
-    referencias(p, &arquivos);
-    comandos_de_arquivo(p, CMD_CLOSE, arquivos);
+    for (Expr *e = referencias(p, 0); e; e = e->proximo) {
+      Comando *c = novo_comando(p, CMD_CLOSE, inicio);
+      c->pos = e->pos;
+      ast_copiar_nome(c->arquivo, e->texto);
+    }
+    if (aceitar(p, "WITH")) exigir(p, "LOCK");
   } else if (aceitar(p, "INITIALIZE")) {
-    referencias(p, NULL);
+    Comando *c = novo_comando(p, CMD_INITIALIZE, inicio);
+    c->alvos = referencias(p, 0);
+    for (Expr *e = c->alvos; e; e = e->proximo) verificar_expr(c, e);
     if (aceitar(p, "REPLACING")) {
       do {
+        Expr *s = ast_nova_expr(EX_PALAVRA, p->token->texto, posicao(p->token));
         p->token++; /* categoria: ALPHANUMERIC, NUMERIC, ALPHABETIC... */
         aceitar(p, "DATA");
         exigir(p, "BY");
-        operando(p);
+        s->esq = operando(p);
+        verificar_expr(c, s->esq);
+        AST_ANEXAR(c->substituicoes, s);
       } while (atual(p, "ALPHANUMERIC") || atual(p, "NUMERIC") ||
                atual(p, "ALPHABETIC") || atual(p, "ALPHANUMERIC-EDITED") ||
                atual(p, "NUMERIC-EDITED") || atual(p, "NATIONAL"));
     }
   } else if (aceitar(p, "READ")) {
-    comandos_de_arquivo(p, CMD_READ, referencia_ast(p));
+    Comando *c = novo_comando(p, CMD_READ, inicio);
+    const TokenCobol *arquivo = p->token;
+    nome(p);
+    ast_copiar_nome(c->arquivo, arquivo->texto);
+    c->pos = posicao(arquivo);
     if (aceitar(p, "NEXT")) aceitar(p, "RECORD");
-    if (aceitar(p, "INTO")) referencia(p);
+    else aceitar(p, "RECORD");
+    if (aceitar(p, "INTO")) {
+      c->expr = referencia(p);
+      verificar_expr(c, c->expr);
+    }
     if (aceitar(p, "KEY")) {
       aceitar(p, "IS");
-      referencia(p);
+      verificar_expr(c, referencia(p));
     }
-    tratamento_arquivo(p);
+    tratamento_arquivo(p, c);
     aceitar(p, "END-READ");
   } else if (aceitar(p, "WRITE") || aceitar(p, "REWRITE")) {
-    Operando *registro = referencia_ast(p);
-    if (registro && !strcasecmp(verbo, "WRITE")) {
-      Comando *c = novo_comando(p, CMD_WRITE, inicio);
-      ast_copiar_nome(c->arquivo, arquivo_do_registro(p, registro->texto));
+    int escrever = !strcasecmp(verbo, "WRITE");
+    Comando *c = novo_comando(p, escrever ? CMD_WRITE : CMD_REWRITE, inicio);
+    c->alvos = referencia(p);
+    verificar_expr(c, c->alvos);
+    ast_copiar_nome(c->arquivo, arquivo_do_registro(p, c->alvos->texto));
+    if (aceitar(p, "FROM")) {
+      c->expr = operando(p);
+      verificar_expr(c, c->expr);
     }
-    if (aceitar(p, "FROM")) operando(p);
-    if (aceitar(p, "BEFORE") || aceitar(p, "AFTER")) {
+    if (atual(p, "BEFORE") || atual(p, "AFTER")) {
+      c->opcao = atual(p, "BEFORE") ? 1 : 2;
+      p->token++;
       aceitar(p, "ADVANCING");
-      if (!aceitar(p, "PAGE")) {
-        operando(p);
+      if (aceitar(p, "PAGE")) {
+        c->pagina = 1;
+      } else {
+        c->avanco = operando(p);
+        verificar_expr(c, c->avanco);
         if (!aceitar(p, "LINES")) aceitar(p, "LINE");
       }
     }
-    tratamento_arquivo(p);
-    aceitar(p, !strcasecmp(verbo, "WRITE") ? "END-WRITE" : "END-REWRITE");
+    tratamento_arquivo(p, c);
+    aceitar(p, escrever ? "END-WRITE" : "END-REWRITE");
   } else if (aceitar(p, "START")) {
-    referencia(p);
+    Comando *c = novo_comando(p, CMD_NAO_SUPORTADO, inicio);
+    snprintf(c->texto, sizeof c->texto, "START");
+    verificar_expr(c, referencia(p));
     if (aceitar(p, "KEY")) {
       aceitar(p, "IS");
-      if (!comparador(p)) erro(p, "comparador");
-      referencia(p);
+      char rel[3];
+      if (!comparador(p, rel)) erro(p, "comparador");
+      verificar_expr(c, referencia(p));
     }
-    tratamento_arquivo(p);
+    tratamento_arquivo(p, c);
     aceitar(p, "END-START");
   } else if (aceitar(p, "SET")) {
-    referencias(p, NULL);
-    if (aceitar(p, "UP") || aceitar(p, "DOWN")) exigir(p, "BY");
-    else exigir(p, "TO");
-    operando(p);
+    Comando *c = novo_comando(p, CMD_SET, inicio);
+    c->alvos = referencias(p, 0);
+    for (Expr *e = c->alvos; e; e = e->proximo) verificar_expr(c, e);
+    if (aceitar(p, "UP")) {
+      exigir(p, "BY");
+      c->opcao = SET_SOMAR;
+    } else if (aceitar(p, "DOWN")) {
+      exigir(p, "BY");
+      c->opcao = SET_SUBTRAIR;
+    } else {
+      exigir(p, "TO");
+      c->opcao = atual(p, "TRUE") ? SET_VERDADEIRO : SET_PARA;
+    }
+    c->expr = operando(p);
+    if (c->opcao != SET_VERDADEIRO) verificar_expr(c, c->expr);
   } else if (aceitar(p, "EVALUATE")) {
-    condicao(p, NULL);
-    while (aceitar(p, "ALSO")) condicao(p, NULL);
-    exigir(p, "WHEN");
-    do {
-      if (!aceitar(p, "OTHER")) {
-        condicao(p, NULL);
-        while (aceitar(p, "ALSO")) condicao(p, NULL);
-      }
-      if (!atual(p, "WHEN")) bloco(p);
-    } while (aceitar(p, "WHEN"));
-    aceitar(p, "END-EVALUATE");
+    evaluate(p, novo_comando(p, CMD_EVALUATE, inicio));
   } else if (aceitar(p, "STRING")) {
+    Comando *c = novo_comando(p, CMD_STRING, inicio);
     do {
-      operandos(p, NULL);
+      Expr *itens = operandos(p);
+      Expr *delimitador = NULL;
       if (aceitar(p, "DELIMITED")) {
-        exigir(p, "BY");
-        if (!aceitar(p, "SIZE")) operando(p);
+        aceitar(p, "BY");
+        if (!aceitar(p, "SIZE")) delimitador = operando(p);
+      }
+      verificar_expr(c, delimitador);
+      for (Expr *e = itens; e;) {
+        Expr *seguinte = e->proximo;
+        e->proximo = NULL;
+        ParteString *parte = ast_alocar(sizeof *parte);
+        parte->valor = e;
+        parte->delimitador = delimitador;
+        AST_ANEXAR(c->partes, parte);
+        verificar_expr(c, e);
+        e = seguinte;
       }
     } while (inicia_operando(p));
     exigir(p, "INTO");
-    referencia(p);
-    if (aceitar(p, "WITH")) {
+    c->alvos = referencia(p);
+    verificar_expr(c, c->alvos);
+    if (aceitar(p, "WITH") || atual(p, "POINTER")) {
       exigir(p, "POINTER");
-      referencia(p);
+      c->ponteiro = referencia(p);
+      verificar_expr(c, c->ponteiro);
     }
-    if (aceitar(p, "ON")) {
-      exigir(p, "OVERFLOW");
-      bloco(p);
-    }
+    tratamento_estouro(p, c);
     aceitar(p, "END-STRING");
   } else if (aceitar(p, "INSPECT")) {
-    inspect(p);
+    inspect(p, novo_comando(p, CMD_INSPECT, inicio));
   } else if (aceitar(p, "UNSTRING")) {
-    referencia(p);
+    Comando *c = novo_comando(p, CMD_UNSTRING, inicio);
+    c->expr = referencia(p);
+    verificar_expr(c, c->expr);
     if (aceitar(p, "DELIMITED")) {
       aceitar(p, "BY");
       do {
-        aceitar(p, "ALL");
-        operando(p);
+        Expr *d = operando(p);
+        verificar_expr(c, d);
+        AST_ANEXAR(c->delimitadores, d);
       } while (aceitar(p, "OR"));
     }
     exigir(p, "INTO");
     do {
-      referencia(p);
+      AlvoUnstring *a = ast_alocar(sizeof *a);
+      a->alvo = referencia(p);
+      verificar_expr(c, a->alvo);
       if (aceitar(p, "DELIMITER")) {
         aceitar(p, "IN");
-        referencia(p);
+        a->delimitador_em = referencia(p);
+        verificar_expr(c, a->delimitador_em);
       }
       if (aceitar(p, "COUNT")) {
         aceitar(p, "IN");
-        referencia(p);
+        a->contador = referencia(p);
+        verificar_expr(c, a->contador);
       }
+      AST_ANEXAR(c->alvos_unstring, a);
       aceitar(p, ",");
     } while (p->token->tipo == IDENTIFICADOR &&
              !(p->token->coluna <= 11 && rotulo(p->token)));
     if (aceitar(p, "WITH") || atual(p, "POINTER")) {
       exigir(p, "POINTER");
-      referencia(p);
+      c->ponteiro = referencia(p);
+      verificar_expr(c, c->ponteiro);
     }
     if (aceitar(p, "TALLYING")) {
       aceitar(p, "IN");
-      referencia(p);
+      c->contador = referencia(p);
+      verificar_expr(c, c->contador);
     }
-    while (atual(p, "ON") || atual(p, "OVERFLOW") ||
-           (atual(p, "NOT") && (igual(p->token + 1, "ON") ||
-                                igual(p->token + 1, "OVERFLOW")))) {
-      aceitar(p, "NOT");
-      aceitar(p, "ON");
-      exigir(p, "OVERFLOW");
-      bloco(p);
-    }
+    tratamento_estouro(p, c);
     aceitar(p, "END-UNSTRING");
   } else if (aceitar(p, "CALL")) {
-    operando(p);
+    Comando *c = novo_comando(p, CMD_NAO_SUPORTADO, inicio);
+    Expr *programa = operando(p);
+    snprintf(c->texto, sizeof c->texto, "CALL %s",
+             programa->texto ? programa->texto : "");
+    if (programa->tipo != EX_STR) verificar_expr(c, programa);
     if (aceitar(p, "USING")) {
       do {
         if (aceitar(p, "BY")) {
           if (!aceitar(p, "REFERENCE") && !aceitar(p, "CONTENT")) exigir(p, "VALUE");
         }
-        operando(p);
+        Expr *arg = operando(p);
+        verificar_expr(c, arg);
+        AST_ANEXAR(c->lidos, arg);
         aceitar(p, ",");
       } while (inicia_operando(p) || atual(p, "BY"));
     }
-    if (aceitar(p, "RETURNING") || aceitar(p, "GIVING")) referencia(p);
-    if (aceitar(p, "ON") || atual(p, "EXCEPTION") || atual(p, "OVERFLOW")) {
+    if (aceitar(p, "RETURNING") || aceitar(p, "GIVING")) verificar_expr(c, referencia(p));
+    while (atual(p, "ON") || atual(p, "EXCEPTION") || atual(p, "OVERFLOW") ||
+           (atual(p, "NOT") && (igual(p->token + 1, "ON") ||
+                                igual(p->token + 1, "EXCEPTION")))) {
+      int nao = aceitar(p, "NOT");
+      aceitar(p, "ON");
       if (!aceitar(p, "EXCEPTION")) exigir(p, "OVERFLOW");
-      bloco(p);
+      bloco_em(p, nao ? &c->corpo_nao : &c->corpo);
     }
     aceitar(p, "END-CALL");
   } else if (aceitar(p, "ALTER")) {
+    Comando *c = novo_comando(p, CMD_NAO_SUPORTADO, inicio);
+    snprintf(c->texto, sizeof c->texto, "ALTER");
     do {
       destino(p);
       exigir(p, "TO");
@@ -1012,27 +1362,43 @@ static void instrucao(Parser *p) {
       destino(p);
     } while (nome_paragrafo(p->token) && igual(p->token + 1, "TO"));
   } else if (aceitar(p, "SEARCH")) {
-    aceitar(p, "ALL");
-    referencia(p);
-    if (aceitar(p, "VARYING")) referencia(p);
+    Comando *c = novo_comando(p, CMD_SEARCH, inicio);
+    if (aceitar(p, "ALL")) c->opcao = 1;
+    c->expr = referencia(p);
+    verificar_expr(c, c->expr);
+    if (aceitar(p, "VARYING")) {
+      c->ponteiro = referencia(p);
+      verificar_expr(c, c->ponteiro);
+    }
     if (aceitar(p, "AT")) {
       exigir(p, "END");
-      bloco(p);
+      bloco_em(p, &c->corpo);
     }
     while (aceitar(p, "WHEN")) {
-      condicao(p, NULL);
-      if (!aceitar(p, "NEXT")) bloco(p);
-      else exigir(p, "SENTENCE");
+      Quando *q = ast_alocar(sizeof *q);
+      Objeto *o = ast_alocar(sizeof *o);
+      o->tipo = OBJ_COND;
+      o->cond = condicao(p);
+      verificar_cond(c, o->cond);
+      q->objetos = o;
+      bloco_em(p, &q->comandos);
+      AST_ANEXAR(c->quandos, q);
     }
     aceitar(p, "END-SEARCH");
   } else if (aceitar(p, "EXIT")) {
-    if (!aceitar(p, "PERFORM") && !aceitar(p, "SECTION") &&
-        !aceitar(p, "PARAGRAPH")) aceitar(p, "PROGRAM");
+    Comando *c = novo_comando(p, CMD_EXIT, inicio);
+    if (aceitar(p, "PERFORM")) c->opcao = SAIR_PERFORM;
+    else if (aceitar(p, "SECTION")) c->opcao = SAIR_SECAO;
+    else if (aceitar(p, "PARAGRAPH")) c->opcao = SAIR_PARAGRAFO;
+    else if (aceitar(p, "PROGRAM")) c->opcao = SAIR_PROGRAMA;
   } else if (aceitar(p, "NEXT")) {
     exigir(p, "SENTENCE");
+    novo_comando(p, CMD_PROXIMA_SENTENCA, inicio);
   } else if (aceitar(p, "GOBACK")) {
     novo_comando(p, CMD_STOP_RUN, inicio); /* encerra o programa, como STOP RUN */
-  } else if (!aceitar(p, "CONTINUE")) {
+  } else if (aceitar(p, "CONTINUE")) {
+    novo_comando(p, CMD_CONTINUE, inicio);
+  } else {
     erro(p, "instrucao ou paragrafo");
   }
 }
@@ -1148,23 +1514,29 @@ static void paragrafo_livre(Parser *p, int recuo) {
 
 static void selecao_arquivo(Parser *p) {
   const TokenCobol *inicio = p->token++;
-  aceitar(p, "OPTIONAL");
+  int opcional = aceitar(p, "OPTIONAL");
   const TokenCobol *arquivo = p->token;
   nome(p);
   exigir(p, "ASSIGN");
   aceitar(p, "TO");
+  /* ASSIGN TO DISK "x.dat" / ASSIGN TO DISK: o dispositivo e opcional. */
+  if (atual(p, "DISK") && p->token[1].tipo == STRING) p->token++;
   const TokenCobol *fisico = p->token;
   if (p->token->tipo == STRING) p->token++;
   else nome(p);
-  AST_ANEXAR(p->programa->selects,
-             ast_novo_select(arquivo->texto, fisico->texto, posicao(arquivo)));
+  Selecao *sel = ast_novo_select(arquivo->texto, fisico->texto, posicao(arquivo));
+  sel->destino_literal = fisico->tipo == STRING;
+  sel->opcional = opcional;
+  sel->organizacao = ORG_SEQUENCIAL;
+  AST_ANEXAR(p->programa->selects, sel);
   for (;;) {
     if (aceitar(p, "ORGANIZATION") || atual(p, "LINE") || atual(p, "SEQUENTIAL") ||
         atual(p, "INDEXED") || atual(p, "RELATIVE")) {
       aceitar(p, "IS");
-      if (aceitar(p, "LINE")) exigir(p, "SEQUENTIAL");
-      else if (!aceitar(p, "SEQUENTIAL") && !aceitar(p, "INDEXED") &&
-               !aceitar(p, "RELATIVE")) erro(p, "organizacao do arquivo");
+      if (aceitar(p, "LINE")) exigir(p, "SEQUENTIAL"), sel->organizacao = ORG_LINHA_SEQUENCIAL;
+      else if (aceitar(p, "INDEXED")) sel->organizacao = ORG_INDEXADA;
+      else if (aceitar(p, "RELATIVE")) sel->organizacao = ORG_RELATIVA;
+      else if (!aceitar(p, "SEQUENTIAL")) erro(p, "organizacao do arquivo");
     } else if (aceitar(p, "ACCESS")) {
       aceitar(p, "MODE");
       aceitar(p, "IS");
@@ -1183,7 +1555,7 @@ static void selecao_arquivo(Parser *p) {
     } else if (aceitar(p, "FILE") || atual(p, "STATUS")) {
       exigir(p, "STATUS");
       aceitar(p, "IS");
-      referencia(p);
+      sel->status = referencia(p);
     } else if (aceitar(p, "LOCK")) {
       aceitar(p, "MODE");
       aceitar(p, "IS");
@@ -1288,27 +1660,28 @@ static int figura_numerica(const char *figura) {
 
 /* Registra o item na AST. ZERO em item nao numerico vira o literal "0";
    o registro 01 de um FD passa a apontar para o arquivo (para o WRITE). */
-static void anexar_item(Parser *p, int n, const char *nome_item, const char *figura_pic,
-                        const TokenCobol *valor_inicio, const TokenCobol *valor_fim,
-                        const TokenCobol *nivel_tok) {
+static ItemDados *anexar_item(Parser *p, int n, const char *nome_item, const char *figura_pic,
+                              ValorFaixa *valores, const TokenCobol *nivel_tok) {
   TipoValor tipo = VALOR_NENHUM;
   const char *texto = NULL;
-  Operando *valor = valor_inicio ? operando_da_faixa(p, valor_inicio, valor_fim) : NULL;
+  Operando *valor = valores ? operando_de_expr(valores->de) : NULL;
   if (valor && valor->tipo != OP_IDENT) {
     tipo = valor->tipo == OP_NUM_LIT ? VALOR_NUMERICO : VALOR_STRING;
     texto = valor->texto;
-    if (tipo == VALOR_NUMERICO && !strcmp(texto, "0") && valor_inicio->tipo != NUMERICO &&
+    if (tipo == VALOR_NUMERICO && !strcmp(texto, "0") && valores->de->tipo != EX_NUM &&
         figura_pic && !figura_numerica(figura_pic)) {
       tipo = VALOR_STRING;
       texto = "\"0\"";
     }
   }
+  ItemDados *item = ast_novo_item(n, nome_item, figura_pic, tipo, texto, posicao(nivel_tok));
+  item->valores = valores;
+  item->secao = p->secao_dados;
   /* Nivel 66 (RENAMES) nao existe na AST. */
-  if (n != 66) {
-    AST_ANEXAR(p->programa->itens,
-               ast_novo_item(n, nome_item, figura_pic, tipo, texto, posicao(nivel_tok)));
-  }
-  if (n == 1 && p->fd_atual[0] && nome_item[0]) {
+  if (n != 66) AST_ANEXAR(p->programa->itens, item);
+  if (n == 1 && p->fd_atual[0]) {
+    ast_copiar_nome(item->arquivo, p->fd_atual);
+    if (!nome_item[0]) return item;
     if (p->n_registros == p->cap_registros) {
       p->cap_registros = p->cap_registros ? p->cap_registros * 2 : 8;
       void *novo = realloc(p->registros, p->cap_registros * sizeof *p->registros);
@@ -1322,6 +1695,30 @@ static void anexar_item(Parser *p, int n, const char *nome_item, const char *fig
     ast_copiar_nome(p->registros[p->n_registros].arquivo, p->fd_atual);
     p->n_registros++;
   }
+  return item;
+}
+
+/* Indices de INDEXED BY: viram itens 77 no fim da DATA DIVISION. */
+static void novo_indice(Parser *p, const TokenCobol *t) {
+  ItemDados *item = ast_novo_item(77, t->texto, "9(9)", VALOR_NUMERICO, "1", posicao(t));
+  item->eh_indice = 1;
+  item->uso = USO_INDICE;
+  Expr *um = ast_nova_expr(EX_NUM, "1", posicao(t));
+  item->valores = ast_alocar(sizeof *item->valores);
+  item->valores->de = um;
+  AST_ANEXAR(p->indices, item);
+}
+
+static Uso uso_do_token(const TokenCobol *t) {
+  if (!t) return USO_DISPLAY;
+  if (igual(t, "COMP-3") || igual(t, "COMPUTATIONAL-3") || igual(t, "PACKED-DECIMAL"))
+    return USO_DECIMAL;
+  if (igual(t, "COMP-1") || igual(t, "COMP-2") || igual(t, "COMPUTATIONAL-1") ||
+      igual(t, "COMPUTATIONAL-2")) return USO_PONTO_FLUTUANTE;
+  if (igual(t, "INDEX")) return USO_INDICE;
+  if (igual(t, "POINTER")) return USO_PONTEIRO;
+  if (igual(t, "DISPLAY")) return USO_DISPLAY;
+  return USO_BINARIO;
 }
 
 static void declaracao(Parser *p, int recuo) {
@@ -1351,12 +1748,16 @@ static void declaracao(Parser *p, int recuo) {
     p->resumo.itens++;
     return;
   }
-  if (aceitar(p, "REDEFINES")) referencia(p);
+  char redefine[TAM_NOME] = "";
+  if (aceitar(p, "REDEFINES")) ast_copiar_nome(redefine, referencia(p)->texto);
   int pic = 0;
   int valor = 0;
   const TokenCobol *usage = NULL;
   const char *figura_pic = NULL;
-  const TokenCobol *valor_inicio = NULL, *valor_fim = NULL;
+  ValorFaixa *valores = NULL;
+  int ocorrencias = 0, sinal_separado = 0, sinal_inicial = 0, justificado = 0;
+  int branco_se_zero = 0;
+  char indexado_por[TAM_NOME] = "";
   for (;;) {
     if (!pic && n != 88 && (aceitar(p, "PIC") || aceitar(p, "PICTURE"))) {
       figura(p);
@@ -1364,18 +1765,20 @@ static void declaracao(Parser *p, int recuo) {
       pic = 1;
     } else if (!valor && (aceitar(p, "VALUE") || aceitar(p, "VALUES"))) {
       if (!aceitar(p, "IS")) aceitar(p, "ARE");
-      valor_inicio = p->token;
       do {
-        literal(p);
-        if (!valor_fim) valor_fim = p->token; /* a AST guarda o primeiro valor */
-        if (aceitar(p, "THRU") || aceitar(p, "THROUGH")) literal(p);
+        ValorFaixa *v = ast_alocar(sizeof *v);
+        v->de = literal(p);
+        if (aceitar(p, "THRU") || aceitar(p, "THROUGH")) v->ate = literal(p);
+        AST_ANEXAR(valores, v);
       } while (n == 88 && (aceitar(p, ",") || constante(p) || atual(p, "ALL")));
       valor = 1;
     } else if (aceitar(p, "OCCURS")) {
       if (!inteiro(p->token)) erro(p, "quantidade inteira para OCCURS");
+      ocorrencias = atoi(p->token->texto);
       p->token++;
       if (aceitar(p, "TO")) {
         if (!inteiro(p->token)) erro(p, "quantidade inteira para OCCURS");
+        ocorrencias = atoi(p->token->texto);
         p->token++;
       }
       aceitar(p, "TIMES");
@@ -1386,11 +1789,17 @@ static void declaracao(Parser *p, int recuo) {
       while (aceitar(p, "ASCENDING") || aceitar(p, "DESCENDING")) {
         aceitar(p, "KEY");
         aceitar(p, "IS");
-        referencias(p, NULL);
+        referencias(p, 0);
       }
       if (aceitar(p, "INDEXED")) {
         exigir(p, "BY");
-        referencias(p, NULL);
+        do {
+          aceitar(p, ",");
+          const TokenCobol *t = p->token;
+          nome(p);
+          if (!indexado_por[0]) ast_copiar_nome(indexado_por, t->texto);
+          novo_indice(p, t);
+        } while (p->token->tipo == IDENTIFICADOR || atual(p, ","));
       }
     } else if (aceitar(p, "USAGE")) {
       aceitar(p, "IS");
@@ -1399,11 +1808,17 @@ static void declaracao(Parser *p, int recuo) {
       /* USAGE implicito: 05 X PIC 9(5) COMP-3. */
     } else if (aceitar(p, "SIGN") || atual(p, "LEADING") || atual(p, "TRAILING")) {
       aceitar(p, "IS");
-      if (!aceitar(p, "LEADING")) exigir(p, "TRAILING");
-      if (aceitar(p, "SEPARATE")) aceitar(p, "CHARACTER");
+      if (aceitar(p, "LEADING")) sinal_inicial = 1;
+      else exigir(p, "TRAILING");
+      if (aceitar(p, "SEPARATE")) {
+        aceitar(p, "CHARACTER");
+        sinal_separado = 1;
+      }
     } else if (aceitar(p, "JUSTIFIED") || aceitar(p, "JUST")) {
       aceitar(p, "RIGHT");
+      justificado = 1;
     } else if (aceitar(p, "BLANK")) {
+      branco_se_zero = 1;
       aceitar(p, "WHEN");
       if (!aceitar(p, "ZERO") && !aceitar(p, "ZEROS")) exigir(p, "ZEROES");
     } else if (aceitar(p, "SYNC") || aceitar(p, "SYNCHRONIZED")) {
@@ -1427,7 +1842,15 @@ static void declaracao(Parser *p, int recuo) {
   int elementar = pic || n == 88 || dispensa_pic(usage);
   emitir_linha(p, recuo + profundidade, elementar ? "" : "[grupo] ", inicio, fim);
   p->resumo.itens++;
-  anexar_item(p, n, nome_item, figura_pic, valor_inicio, valor_fim, inicio);
+  ItemDados *item = anexar_item(p, n, nome_item, figura_pic, valores, inicio);
+  item->ocorrencias = ocorrencias;
+  ast_copiar_nome(item->redefine, redefine);
+  item->uso = uso_do_token(usage);
+  item->sinal_separado = sinal_separado;
+  item->sinal_inicial = sinal_inicial;
+  item->justificado = justificado;
+  item->branco_se_zero = branco_se_zero;
+  ast_copiar_nome(item->indexado_por, indexado_por);
 }
 
 /* FD/SD nome [clausulas descritivas: BLOCK CONTAINS, RECORD CONTAINS,
@@ -1456,6 +1879,7 @@ static void dados(Parser *p) {
       em_arquivo = atual(p, "FILE");
       p->fd_atual[0] = '\0';
       p->em_working = atual(p, "WORKING-STORAGE") || atual(p, "LOCAL-STORAGE");
+      p->secao_dados = em_arquivo ? 1 : atual(p, "LINKAGE") ? 2 : 0;
       secao(p, 1);
       recuo = 2;
     } else if (em_arquivo && (atual(p, "FD") || atual(p, "SD"))) {
@@ -1474,7 +1898,7 @@ static void procedimento(Parser *p) {
   exigir(p, "DIVISION");
   area_a(p, cab, "cabecalho de divisao");
   const TokenCobol *using = p->token;
-  if (aceitar(p, "USING")) referencias(p, NULL);
+  if (aceitar(p, "USING")) referencias(p, 0);
   const TokenCobol *fim_using = p->token;
   exigir(p, ".");
   emitir(p, 0, "PROCEDURE DIVISION (linha %d)\n", cab->linha);
@@ -1519,6 +1943,7 @@ static void procedimento(Parser *p) {
       } while (inicio_instrucao(p));
       exigir(p, ".");
       r->sentencas++;
+      p->sentenca++;
     }
   }
   if (aceitar(p, "END")) {
@@ -1541,6 +1966,8 @@ int analisar_sintaxe(const TokenCobol *tokens, const char *arquivo, Programa **p
   identificacao(&p);
   if (atual(&p, "ENVIRONMENT")) ambiente(&p);
   if (atual(&p, "DATA")) dados(&p);
+  AST_ANEXAR(p.programa->itens, p.indices);
+  p.programa->virgula_decimal = p.virgula_decimal;
   procedimento(&p);
   Resumo *r = &p.resumo;
   fputs(r->texto ? r->texto : "", stdout);

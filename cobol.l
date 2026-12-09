@@ -5,6 +5,11 @@
 #include <strings.h>
 #include "parser.h"
 #include "semantico.h"
+#include "gerador.h"
+#include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
+#include <unistd.h>
 
 static const char *fonte = "<stdin>";
 
@@ -452,6 +457,64 @@ void preprocessar(FILE *arquivo) {
   verificar_literal_no_fim();
 }
 
+/* Opcoes da linha de comando (secao 5: geracao de codigo). */
+static const char *opcao_saida = NULL;  /* -o executavel */
+static int opcao_so_c = 0;              /* -C: gera o C e nao chama o GCC */
+static int opcao_executar = 0;          /* -x: executa o programa gerado */
+static int opcao_silencioso = 0;        /* -q: sem tabelas de analise */
+static char caminho_executavel[PATH_MAX];
+static char caminho_c[PATH_MAX + 2];
+
+/* runtime/cobol_rt.c: ao lado do compilador (build/../runtime) ou em
+   COBOL_RUNTIME. */
+static const char *localizar_runtime(void) {
+  static char caminho[PATH_MAX];
+  const char *ambiente = getenv("COBOL_RUNTIME");
+  if (ambiente && access(ambiente, R_OK) == 0) return realpath(ambiente, caminho) ? caminho : ambiente;
+  char exe[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n > 0) {
+    exe[n] = '\0';
+    char *dir = dirname(exe);
+    const char *candidatos[] = {"%s/runtime/cobol_rt.c", "%s/../runtime/cobol_rt.c"};
+    for (int i = 0; i < 2; i++) {
+      char tentativa[PATH_MAX];
+      snprintf(tentativa, sizeof tentativa, candidatos[i], dir);
+      if (realpath(tentativa, caminho) && access(caminho, R_OK) == 0) return caminho;
+    }
+  }
+  if (realpath("runtime/cobol_rt.c", caminho)) return caminho;
+  return NULL;
+}
+
+/* Nome do executavel: -o, ou o nome do fonte sem extensao (diretorio atual). */
+static void nomes_de_saida(void) {
+  if (opcao_saida) {
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%s", opcao_saida);
+  } else {
+    char copia[PATH_MAX];
+    snprintf(copia, sizeof copia, "%s", strcmp(fonte, "<stdin>") ? fonte : "programa");
+    char *base = basename(copia);
+    char *ponto = strrchr(base, '.');
+    if (ponto && ponto != base) *ponto = '\0';
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%s", base);
+  }
+  snprintf(caminho_c, sizeof caminho_c, "%s.c", caminho_executavel);
+}
+
+static int gerar(Programa *programa) {
+  printf("\n=== GERACAO DE CODIGO ===\n");
+  const char *runtime = localizar_runtime();
+  if (!runtime) {
+    fprintf(stderr, "%s: erro de geracao: runtime/cobol_rt.c nao encontrado "
+            "(defina COBOL_RUNTIME)\n", fonte);
+    return 1;
+  }
+  nomes_de_saida();
+  fflush(stdout);
+  return gerar_codigo(programa, fonte, caminho_c, opcao_so_c ? NULL : caminho_executavel, runtime);
+}
+
 static int executar_parser(void) {
   size_t capacidade = (size_t)tamanho_texto + 1;
   TokenCobol *tokens = malloc(capacidade * sizeof *tokens);
@@ -505,19 +568,53 @@ static int executar_parser(void) {
     ResultadoSemantico semantica = analisar_semantica(programa, 1);
     if (semantico_houve_erros(semantica)) resultado = 1;
   }
+
+  /* Secao 5: so gera codigo de um programa sem erros E ou S. */
+  if (resultado == 0) {
+    resultado = gerar(programa);
+  } else {
+    printf("\n=== GERACAO DE CODIGO ===\n"
+           "Nao executada: o fonte tem erros; nenhum executavel foi gerado.\n");
+  }
   free(tokens);
   free(lexemas);
   return resultado;
 }
 int main(int argc, char *argv[]) {
   FILE *arquivo = stdin;
-
-  if (argc > 2) {
-    fprintf(stderr, "Uso: %s [fonte.cob]\n", argv[0]);
+  const char *uso =
+    "Uso: %s [-o executavel] [-C] [-x] [-q] [fonte.cob]\n"
+    "  -o nome  nome do executavel (padrao: nome do fonte sem extensao)\n"
+    "  -C       so gera o codigo C (nome.c), sem chamar o GCC\n"
+    "  -x       executa o programa logo depois de compilar\n"
+    "  -q       nao imprime as tabelas das analises (so os diagnosticos)\n";
+  int i = 1;
+  for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+    if (!strcmp(argv[i], "-o") && i + 1 < argc) opcao_saida = argv[++i];
+    else if (!strcmp(argv[i], "-C")) opcao_so_c = 1;
+    else if (!strcmp(argv[i], "-x")) opcao_executar = 1;
+    else if (!strcmp(argv[i], "-q")) opcao_silencioso = 1;
+    else {
+      fprintf(stderr, uso, argv[0]);
+      return 1;
+    }
+  }
+  if (argc - i > 1) {
+    fprintf(stderr, uso, argv[0]);
     return 1;
   }
-  if (argc == 2) {
-    fonte = argv[1];
+  int saida_original = -1;
+  if (opcao_silencioso) {
+    fflush(stdout);
+    saida_original = dup(STDOUT_FILENO);
+    int nulo = open("/dev/null", O_WRONLY);
+    if (nulo >= 0) {
+      dup2(nulo, STDOUT_FILENO);
+      close(nulo);
+    }
+  }
+  if (argc - i == 1) {
+    fonte = argv[i];
     arquivo = fopen(fonte, "r");
     if (arquivo == NULL) {
       perror(fonte);
@@ -531,5 +628,18 @@ int main(int argc, char *argv[]) {
   YY_BUFFER_STATE buffer = yy_scan_string(texto_normalizado);
   int resultado = executar_parser();
   yy_delete_buffer(buffer);
+  fflush(stdout);
+  if (saida_original >= 0) {
+    dup2(saida_original, STDOUT_FILENO);
+    close(saida_original);
+  }
+  if (resultado == 0 && opcao_executar && !opcao_so_c) {
+    char comando[PATH_MAX + 2];
+    snprintf(comando, sizeof comando, "%s%s",
+             strchr(caminho_executavel, '/') ? "" : "./", caminho_executavel);
+    execl(comando, comando, (char *)NULL);
+    perror(comando);
+    return 1;
+  }
   return resultado;
 }

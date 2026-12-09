@@ -1,8 +1,8 @@
 CC = gcc
 FLEX = flex
 CFLAGS = -O2 -Wall -Wextra -std=gnu11
-FONTES = parser.c semantico.c ast.c
-CABECALHOS = parser.h semantico.h ast.h
+FONTES = parser.c semantico.c ast.c gerador.c
+CABECALHOS = parser.h semantico.h ast.h gerador.h runtime/cobol_rt.c
 
 .PHONY: all
 all: build/cobol
