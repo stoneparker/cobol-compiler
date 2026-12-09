@@ -659,20 +659,364 @@ símbolo é declarado *weak*, e o `CALL` executa o `ON EXCEPTION`.
 
 ## 9. Runtime (`runtime/cobol_rt.c`)
 
-O runtime não é compilado separadamente: o `.c` gerado faz
-`#include "/caminho/runtime/cobol_rt.c"` e todas as funções são `static`.
+### 9.1 Para que serve
 
-| Parte | Conceito |
+O C gerado (seção 8) é curto porque **não sabe fazer nada sozinho**: ele
+só diz *onde* está cada dado e *qual operação* fazer. Quem sabe *como* um
+`MOVE`, um `ADD` ou um `DISPLAY` funcionam em COBOL é o runtime.
+
+| Quem | Sabe |
 | --- | --- |
-| `Dec` | número decimal: mantissa `__int128` (até 37 dígitos) + expoente. Toda a aritmética é exata, sem `double` |
-| `rt_valor` / `rt_guardar` | converte entre os bytes do campo e `Dec`; `rt_guardar` alinha a vírgula, trunca ou arredonda (`ROUNDED`) e indica estouro (`ON SIZE ERROR`) |
-| `rt_mover` | o `MOVE` completo: alfanumérico (preenche com espaços ou trunca), numérico (alinha pela vírgula) e edição de PIC (`rt_editar`: `Z`, `*`, `$`, `CR`...) |
-| `rt_exibir` / `rt_aceitar` | `DISPLAY` e `ACCEPT` |
-| `rt_abrir/ler/escrever/fechar` | arquivos `LINE SEQUENTIAL` e `SEQUENTIAL`, com `FILE STATUS` |
-| `rt_string`, `rt_unstring`, `rt_inspect` | comandos de texto |
-| `rt_f_*` | funções intrínsecas (`FUNCTION UPPER-CASE`...) |
-| `rt_abortar(linha, ...)` | erro em tempo de execução com a linha do fonte COBOL |
-| `rt_entrar_perform` / limite do `ACCEPT` | proteções: `PERFORM` recursivo sem fim e `ACCEPT` sem entrada encerram com mensagem, em vez de estourar a pilha ou travar |
+| gerador (`gerador.c`) | em que bytes fica cada item, qual é a sua PIC e qual função chamar para cada comando |
+| runtime (`cobol_rt.c`) | as regras do COBOL: como um número é guardado, como o `MOVE` converte, como a PIC editada formata, como um arquivo é lido |
+
+A divisão evita repetir a mesma lógica em cada programa gerado. Assim, uma
+correção no runtime vale para todos os programas na próxima compilação.
+
+**Como entra no executável.** O runtime não é uma biblioteca compilada à
+parte. A segunda linha de todo `.c` gerado é:
+
+```c
+#include "/caminho/do/projeto/runtime/cobol_rt.c"
+```
+
+Todas as funções são `static`. O programa vira uma única unidade de
+compilação, não há biblioteca para ligar, e o GCC descarta o que não é
+usado. O caminho vem de `localizar_runtime()` no `cobol.l`; a variável
+`COBOL_RUNTIME` pode indicar outro.
+
+### 9.2 Os três tipos básicos
+
+Todo o runtime gira em torno de três tipos, definidos no início do arquivo.
+
+#### `Atrib`: o que a PIC diz sobre um item
+
+```c
+typedef struct {
+  char tipo;        /* 'X' alfanumérico, 'A' alfabético, '9' numérico,
+                       'E' numérico editado, 'G' grupo, 'F' figurativa */
+  int digitos;      /* '9': total de dígitos            (PIC S9(3)V99 → 5) */
+  int escala;       /* '9': dígitos depois do V         (PIC S9(3)V99 → 2) */
+  int sinal;        /* tem S na PIC */
+  int sinal_sep, sinal_ini;   /* SIGN SEPARATE / SIGN LEADING */
+  const char *pic;  /* 'E': a figura expandida, ex. "-ZZ,ZZ9.99" */
+  int justificado, branco_zero;  /* JUSTIFIED RIGHT / BLANK WHEN ZERO */
+} Atrib;
+```
+
+O gerador emite um `Atrib` constante por item elementar:
+
+```c
+static const Atrib AT_1 = {'9', 5, 2, 1, 0, 0, NULL, 0, 0};    /* PRECO  PIC S9(3)V99 */
+static const Atrib AT_4 = {'E', 3, 0, 0, 0, 0, "-ZZ,ZZ9.99", 0, 0}; /* TELA */
+```
+
+#### `Campo`: um pedaço de memória e a sua PIC
+
+```c
+typedef struct {
+  unsigned char *d;   /* onde estão os bytes */
+  int tam;            /* quantos bytes */
+  const Atrib *a;     /* como interpretá-los */
+} Campo;
+```
+
+É assim que o runtime recebe qualquer dado. O gerador monta um `Campo`
+com uma de três macros:
+
+| Macro | Uso | Exemplo |
+| --- | --- | --- |
+| `RT_CAMPO(ptr, tam, &AT_n)` | um item do programa | `RT_CAMPO(A_1 + 0, 5, &AT_1)` (PRECO) |
+| `RT_LIT("texto", n)` | literal alfanumérico | `RT_LIT("ANA", 3)` |
+| `RT_FIG("0", 1)` | figurativa (`ZEROS`, `SPACES`, `ALL "*"`): o padrão se repete até encher o destino | `RT_FIG(" ", 1)` |
+
+#### `Dec`: um número durante o cálculo
+
+```c
+typedef struct {
+  __int128 m;   /* mantissa (inteiro de 128 bits) */
+  int e;        /* casas decimais: valor = m / 10^e */
+} Dec;
+```
+
+Por exemplo, `-12.50` é `{m = -1250, e = 2}`, e `RT_DEC(-125, 1)` também
+vale −12,5. Literais numéricos chegam ao C já nesse formato.
+
+**Por que não `double`?** Porque `double` é binário e não representa
+`0.1` com exatidão. Em C, `0.1 + 0.2` dá `0.30000000000000004`. O COBOL
+exige aritmética decimal exata, já que é usado para dinheiro. Com uma
+mantissa inteira de 128 bits cabem até 37 dígitos (`RT_MAX_DIGITOS`), mais
+que os 18 de uma PIC. Só `**` com expoente fracionário passa por
+`long double`.
+
+### 9.3 Como um número fica na memória
+
+Os itens usam `USAGE DISPLAY`: **um dígito ASCII por byte**, como em um
+arquivo COBOL. O `V` não ocupa byte (a vírgula é implícita, guardada em
+`Atrib.escala`). O sinal fica embutido no último dígito:
+
+```
+PRECO  PIC S9(3)V99  VALUE -12.50          5 bytes: '0' '1' '2' '5' 'p'
+                                                     └─ inteiro ─┘└dec┘
+QTD    PIC 9(2)      VALUE 3               2 bytes: '0' '3'
+NOME   PIC X(6)      VALUE 'ANA'           6 bytes: 'A' 'N' 'A' ' ' ' ' ' '
+```
+
+No último byte de um número negativo, os dígitos `0`–`9` viram `p`–`y`
+(`'p'` = 0 negativo, `'q'` = 1 negativo...). Essa é a convenção do
+GnuCOBOL em ASCII. Com `SIGN SEPARATE`, o sinal ocupa um byte próprio
+(`+`/`-`). `rt_valor` também aceita a convenção EBCDIC (`{`, `A`–`I`, `}`,
+`J`–`R`), para ler arquivos vindos de mainframe.
+
+### 9.4 A conversão central: `rt_valor` e `rt_guardar`
+
+Quase tudo passa por duas funções que convertem nos dois sentidos:
+
+```
+  PRECO (bytes)      rt_valor        Dec          cálculo           Dec            rt_guardar      TOTAL (bytes)
+   "0125p"      ───────────────▶  {-1250, 2}  ──── × 3 ────▶  {-3750, 2}  ─────────────────▶   "000375p"
+   PIC S9(3)V99                    = -12.50                    = -37.50                       PIC S9(5)V99
+```
+
+- **`rt_valor(Campo) → Dec`:** lê os dígitos e o sinal de um campo
+  numérico, usando `escala` para saber onde fica a vírgula. Para um campo
+  alfanumérico, interpreta o texto (`" 12.50-"`, `"1,234.5"`...). Espaços
+  valem zero.
+- **`rt_guardar(Campo, Dec, arredondar, checar) → estouro`:** grava um
+  número num campo, seguindo as regras do COBOL:
+  1. ajusta as casas decimais à `escala` do destino, truncando, ou
+     arredondando com `ROUNDED` (`arredondar = 1`);
+  2. se a parte inteira não cabe, há **estouro**. Com `checar = 1`
+     (`ON SIZE ERROR`), devolve 1 **sem alterar o campo**. Com
+     `checar = 0`, descarta os dígitos da esquerda, como o COBOL faz:
+     1234 em `PIC 99` vira 34;
+  3. escreve os dígitos e embute o sinal se a PIC tiver `S`. Sem `S`, o
+     valor fica positivo;
+  4. se o destino é editado (`'E'`), chama `rt_editar`. Se é alfanumérico,
+     grava os dígitos como texto.
+
+Por isso todo comando aritmético gerado tem a mesma forma: **ler com
+`rt_valor` → calcular com `Dec` → gravar com `rt_guardar`**. Veja o
+`MULTIPLY PRECO BY QTD GIVING TOTAL ON SIZE ERROR DISPLAY 'ESTOUROU'`:
+
+```c
+{
+  int e_ = 0;
+  rt_erro_calculo = 0;                                   /* zera o aviso de divisão por zero */
+  Dec a_ = rt_valor(RT_CAMPO(A_1 + 0, 5, &AT_1));         /* PRECO → -12.50 */
+  Dec b_ = rt_valor(RT_CAMPO(A_2 + 0, 2, &AT_2));         /* QTD   → 3      */
+  Dec r_ = rt_multiplica(a_, b_);                         /* -37.50         */
+  if (!rt_erro_calculo)
+    e_ |= rt_guardar(RT_CAMPO(A_3 + 0, 7, &AT_3), r_, 0, 1);   /* checar = 1 */
+  if (e_ || rt_erro_calculo) {                            /* ON SIZE ERROR  */
+    rt_exibir(RT_LIT("ESTOUROU", 8));
+    rt_fim_linha();
+  }
+}
+```
+
+### 9.5 Aritmética com `Dec`
+
+| Função | O que faz |
+| --- | --- |
+| `rt_soma`, `rt_subtrai` | alinham as casas decimais (`rt_alinhar`) e somam as mantissas |
+| `rt_multiplica` | multiplica mantissas e soma as escalas (`{125,1} × {3,0} = {375,1}`) |
+| `rt_divide` | calcula com 24 casas decimais (`RT_ESCALA_DIVISAO`); divisão por zero liga `rt_erro_calculo` e devolve 0 |
+| `rt_potencia`, `rt_negativo` | `**` e menos unário |
+| `rt_escala(dec, e, arredondar)` | muda o número de casas, truncando ou arredondando |
+| `rt_compara_num(a, b)` | devolve −1, 0 ou 1 |
+| `rt_inteiro(dec)` | converte para `long long` (subscritos, `PERFORM n TIMES`) |
+
+Os resultados intermediários **não** são truncados: só `rt_guardar`, no
+destino final, aplica a PIC. É o que o COBOL especifica:
+`COMPUTE X = 10 / 3 * 3` usa a divisão com 24 casas antes de multiplicar.
+
+### 9.6 `MOVE`: `rt_mover(destino, origem)`
+
+O `MOVE` do COBOL não é uma cópia de bytes: o resultado depende das
+categorias da origem e do destino. `rt_mover` decide assim:
+
+| Origem → destino | Regra | Exemplo |
+| --- | --- | --- |
+| qualquer → numérico ou editado | `rt_guardar(destino, rt_valor(origem))`: alinha pela vírgula | `"12.5"` → `PIC 9(3)V99` = `01250` |
+| numérico → alfanumérico | copia os dígitos sem o sinal, alinhados à esquerda | `-0042` → `PIC X(6)` = `"0042  "` |
+| alfanumérico → alfanumérico | copia à esquerda; preenche com espaços ou trunca à direita | `"ANA"` → `PIC X(6)` = `"ANA   "` |
+| com `JUSTIFIED RIGHT` | alinha à direita | `"ANA"` → `"   ANA"` |
+| grupo ↔ qualquer | cópia de bytes, sem conversão (como no COBOL) | |
+| figurativa → qualquer | repete o padrão (`SPACES`, `ALL "*"`); `ZEROS` em numérico grava zero | |
+
+`rt_limpar` é o "valor padrão" usado por `INITIALIZE` e na inicialização:
+zero para numéricos e espaços para o resto.
+
+### 9.7 PIC editada: `rt_editar`
+
+Um item editado (`Z`, `*`, `$`, `,`, `.`, `+`, `-`, `CR`, `DB`, `B`, `0`,
+`/`) só serve para exibir. `rt_editar` recebe o valor e monta o texto
+posição por posição, seguindo a figura guardada em `Atrib.pic`: supressão
+de zeros, inserção de separadores, sinal fixo ou flutuante e
+`BLANK WHEN ZERO`. Com `DECIMAL-POINT IS COMMA`, ponto e vírgula trocam de
+papel (`rt_virgula`).
+
+```
+MOVE TOTAL TO TELA      TOTAL PIC S9(5)V99 = -37.50     TELA PIC -ZZ,ZZ9.99
+                                                         → "-    37.50"
+```
+
+### 9.8 Comparações e testes de classe
+
+- `rt_compara_num(Dec, Dec)` compara números com escalas diferentes
+  (`1.50 = 1.5`).
+- `rt_compara_alfa(Campo, Campo)` compara byte a byte e completa o menor
+  com espaços, como o COBOL: `"ANA" = "ANA   "` é verdadeiro. Figurativas
+  repetem o padrão.
+- `rt_classe(Campo, "NUMERIC" | "ALPHABETIC" | "POSITIVE" | ...)`
+  implementa os testes `IS NUMERIC` e semelhantes, levando em conta o
+  sinal embutido.
+
+O gerador escolhe entre a comparação numérica e a alfanumérica pelas
+categorias dos dois lados (seção 8.3).
+
+### 9.9 `DISPLAY` e `ACCEPT`
+
+- `DISPLAY A " " B` vira uma chamada `rt_exibir(campo)` por item, seguida
+  de `rt_fim_linha()` (sem `WITH NO ADVANCING`, quebra a linha). Número com
+  `V` ou `S` é mostrado como no GnuCOBOL, com sinal e ponto:
+  `TOTAL PIC S9(5)V99` sai `-00037.50`. Os outros campos saem byte a byte.
+- `ACCEPT X` (`rt_aceitar`) lê uma linha da entrada padrão. Para destino
+  numérico, converte o texto com o mesmo leitor do `rt_valor`; para
+  alfanumérico, copia e completa com espaços.
+- `ACCEPT X FROM DATE/TIME/DAY...` (`rt_aceitar_data`) monta o texto com
+  `strftime` e faz um `rt_mover`.
+- Se a entrada acabou, `ACCEPT` devolve vazio. Depois de 10 tentativas sem
+  entrada, encerra (seção 9.12).
+
+### 9.10 Arquivos
+
+Cada `SELECT` vira uma variável `Arquivo` gerada, ligada à área do `FD`:
+
+```c
+static Arquivo ARQ_0 = {.nome = "SAIDA", .destino = "saida.txt",
+                        .organizacao = RT_LINHA, .registro = A_0,
+                        .tam_registro = sizeof A_0};
+```
+
+`registro` aponta para a área do `FD` (`A_0`): `READ` escreve direto nos
+bytes que o programa usa como registro, e `WRITE` lê de lá.
+
+| Comando | Função | Comportamento |
+| --- | --- | --- |
+| `OPEN` | `rt_abrir(&ARQ, modo, linha)` | `INPUT`=`rb`, `OUTPUT`=`wb`, `I-O`=`r+b`, `EXTEND`=`ab`. O nome físico pode ser trocado pela variável de ambiente `DD_<destino>` |
+| `READ` | `rt_ler` | devolve 0 (leu), 1 (fim: executa `AT END`) ou 2 (erro) |
+| `WRITE` | `rt_escrever` | aceita `ADVANCING n LINES/PAGE` |
+| `REWRITE` | `rt_regravar` | volta à posição do último `READ` e regrava |
+| `CLOSE` | `rt_fechar` | |
+
+**Organização.** `LINE SEQUENTIAL` tem um registro por linha de texto: os
+espaços à direita são cortados na gravação e devolvidos na leitura.
+`SEQUENTIAL` usa registros de tamanho fixo, com bytes crus. `INDEXED` e
+`RELATIVE` são tratados como sequenciais, e o gerador avisa.
+
+**`FILE STATUS`.** Cada operação produz um código de dois dígitos
+(`rt_status`):
+
+| Código | Significado |
+| --- | --- |
+| `00` | sucesso |
+| `05` | `OPEN` de arquivo `OPTIONAL` que não existe |
+| `10` | fim de arquivo |
+| `35` | `OPEN INPUT` de arquivo que não existe |
+| `37` | não foi possível abrir para gravação |
+| `41` / `42` | `OPEN` de arquivo já aberto / `CLOSE` de arquivo fechado |
+| `43` | `REWRITE` sem `READ` anterior |
+| `47` / `48` | `READ` ou `WRITE` no modo errado |
+
+Se o programa declarou `FILE STATUS IS WS-STATUS`, o código é gravado
+nesse campo, e o programa decide o que fazer. Se não declarou, códigos
+`3x` e `4x` encerram o programa com mensagem (seção 9.12), para o erro não
+passar despercebido.
+
+### 9.11 Outros grupos de funções
+
+| Grupo | Funções | Observação |
+| --- | --- | --- |
+| subscritos e referência parcial | `rt_indice`, `rt_parcial` | conferem os limites e encerram com erro se `T(0)` ou `X(5:10)` saem do campo |
+| texto | `rt_string`, `rt_unstring`, `rt_inspect`, `rt_converter` | `STRING`, `UNSTRING`, `INSPECT TALLYING/REPLACING`, `INSPECT CONVERTING` |
+| funções intrínsecas | `rt_f_*` (`rt_f_maiusculas`, `rt_f_aparar`, `rt_f_data_atual`, `rt_f_mod`...) | resultados de texto ficam num anel de 16 buffers temporários (`rt_temporario`), suficiente para as funções aninhadas de uma instrução |
+
+### 9.12 Erros e proteções em tempo de execução
+
+`rt_abortar(linha, mensagem)` é a saída de emergência. Ela descarrega o
+`stdout`, imprime
+
+```
+PROG: erro em tempo de execucao (linha 24 do fonte): subscrito 11 fora dos limites (1 a 10)
+```
+
+e encerra com código 1. A linha é a do fonte COBOL, que o gerador passa
+como argumento. Se a linha é de um copybook, a tabela `rt_origens` (seção
+3.5) converte o número: `(linha 3 de COD001A.cpy)`.
+
+Duas proteções evitam que um programa trave ou quebre:
+
+- **`rt_entrar_perform()`**, chamada no início de `executar()`. Cada
+  `PERFORM` é uma chamada C, então um parágrafo que faz `PERFORM` de si
+  mesmo sem parar estouraria a pilha (segmentation fault). A função mede
+  a profundidade da pilha e, a 3/4 do limite (`ulimit -s`), encerra com
+  `PERFORM aninhado demais`.
+- **Limite de `ACCEPT` sem entrada.** Um menu que repete a pergunta quando
+  recebe resposta vazia ficaria em laço infinito quando a entrada acaba.
+  Na 11ª tentativa, o programa encerra com `ACCEPT sem dados`.
+
+### 9.13 Ciclo de vida de um programa gerado
+
+```
+main()
+ ├─ rt_iniciar("PROG", virgula)   nome para as mensagens; liga DECIMAL-POINT IS COMMA
+ ├─ inicializar()                 (gerado)
+ │    ├─ memset(A_n, ' ')         toda área começa com espaços
+ │    ├─ rt_limpar(...)           numéricos viram zero
+ │    ├─ rt_guardar / rt_mover    aplicam os VALUE
+ │    └─ rt_registrar(&ARQ_n)     guarda os arquivos para o fechamento final
+ ├─ executar(0, -1)               (gerado) a PROCEDURE DIVISION
+ └─ rt_parar(codigo)              STOP RUN: fecha os arquivos abertos e chama exit()
+```
+
+Em um subprograma (`CALL`, seção 8.4), não há `main`. `COB_NOME` chama
+`inicializar()` só na primeira vez, e `GOBACK` volta por `longjmp`.
+
+### 9.14 Exemplo completo
+
+Este programa, compilado e executado, exercita as partes acima:
+
+```cobol
+       01 PRECO   PIC S9(3)V99 VALUE -12.5.
+       01 QTD     PIC 9(2)     VALUE 3.
+       01 TOTAL   PIC S9(5)V99.
+       01 TELA    PIC -ZZ,ZZ9.99.
+       01 NOME    PIC X(6)     VALUE 'ANA'.
+       ...
+           MULTIPLY PRECO BY QTD GIVING TOTAL       *> rt_valor, rt_multiplica, rt_guardar
+           MOVE TOTAL TO TELA                       *> rt_mover → rt_guardar → rt_editar
+           DISPLAY TOTAL ' ' TELA ' [' NOME ']'     *> rt_exibir ×6, rt_fim_linha
+           OPEN OUTPUT SAIDA                        *> rt_abrir
+           MOVE NOME TO LINHA                       *> rt_mover (alfanumérico)
+           WRITE LINHA                              *> rt_escrever (LINE SEQUENTIAL)
+           CLOSE SAIDA                              *> rt_fechar
+```
+
+Saída: `-00037.50 -    37.50 [ANA   ]`. O arquivo `saida.txt` fica com a
+linha `ANA`: na gravação `LINE SEQUENTIAL`, os espaços à direita do
+registro são cortados.
+
+### 9.15 Ao mexer no runtime
+
+- Ele é incluído **como texto** em cada programa. Depois de alterá-lo, os
+  programas precisam ser compilados de novo; não é preciso recompilar o
+  compilador.
+- Tudo deve continuar `static`, e os nomes devem começar com `rt_`/`RT_`,
+  para não colidir com os nomes gerados (`A_n`, `AT_n`, `P0`...).
+- Um comando novo normalmente precisa de uma função nova aqui e de uma
+  chamada a ela em `comando()` no `gerador.c` (seção 11).
 
 ---
 
