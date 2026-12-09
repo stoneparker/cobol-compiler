@@ -7,25 +7,13 @@ sentenças. Em caso de erro, exibe a posição original e retorna código 1.
 
 ## Build e execução no WSL
 
-Com Flex, GCC e Make instalados, execute:
-
-```sh
-make
-./build/cobol_parser programa.cob
-make test
-```
-
-Sem Make, o build equivalente ao da primeira entrega é:
+Execute:
 
 ```sh
 flex cobol.l
 gcc lex.yy.c parser.c -o cobol_lexer
 ./cobol_lexer programa.cob
 ```
-
-A suíte de testes usa Python 3. O executável lê o fonte do arquivo indicado
-ou da entrada padrão, mostra a separação de colunas e a tabela de tokens e,
-se o lexer aceitar o fonte, executa a análise sintática.
 
 Quando a análise termina sem erros, o executável imprime no stdout o resultado
 de cada divisão reconhecida: o `PROGRAM-ID` e os parágrafos da
@@ -51,7 +39,7 @@ etapas seguintes.
 
 ## Regras da especificação tratadas como aviso
 
-Alguns fontes da disciplina e programas reais divergem da especificação em
+As especificações do trabalho da disciplina e programas reais divergem da especificação em
 pontos que compiladores como o GnuCOBOL aceitam. Nesses casos o parser emite
 um aviso (severidade W da seção 6) no stderr, no formato
 `arquivo:linha:coluna: aviso: ...`, e não impede a compilação:
@@ -63,11 +51,6 @@ um aviso (severidade W da seção 6) no stderr, no formato
   declara `77 WKS-OPCAO PIC A(01).`. Na `FILE SECTION` e na `LINKAGE` o
   `VALUE` não se aplica. O nível 88 continua exigindo `VALUE`.
 
-Essas decisões precisam ser confirmadas com o professor.
-
 ## Testes
 
-Os testes usam fontes locais e cópias dos dois fontes de erro da primeira
-entrega em `tests/regressao/`, para que a contagem de erros léxicos não
-dependa das versões da raiz. A validação dos sete fontes oficiais da
-apresentação continua pendente.
+A preencher!!
