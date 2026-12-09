@@ -11,8 +11,8 @@ Com Make:
 
 ```sh
 make                      # gera build/cobol
-./build/cobol programa.cob   # analisa e gera ./programa (e programa.c)
-./programa                   # executa o programa compilado
+./build/cobol programa.cob   # analisa e gera saida/programa (e saida/programa.c)
+./saida/programa             # executa o programa compilado
 make test                 # teste da semantica e testes em Python
 ```
 
@@ -22,14 +22,15 @@ Sem Make:
 flex cobol.l
 gcc lex.yy.c parser.c semantico.c ast.c gerador.c -o cobol_lexer
 ./cobol_lexer programa.cob
-./programa
+./saida/programa
 ```
 
 Opções do compilador:
 
 | Opção | Efeito |
 | --- | --- |
-| `-o nome` | nome do executável (padrão: nome do fonte sem extensão, no diretório atual) |
+| `-d pasta` | pasta dos programas gerados (padrão: `saida`, criada se não existir) |
+| `-o nome` | nome do executável dentro da pasta (padrão: nome do fonte sem extensão); com `/`, caminho completo |
 | `-C` | gera só o código C (`nome.c`), sem chamar o GCC |
 | `-x` | executa o programa logo depois de compilar |
 | `-q` | não imprime as tabelas das análises, só os diagnósticos |
@@ -101,7 +102,7 @@ A expansão de `COPY` e a geração de código pertencem às etapas seguintes.
 
 A especificação permite gerar C diretamente, sem código intermediário. O
 módulo `gerador.c` percorre a AST já validada pela análise semântica, gera
-`nome.c` e chama `gcc -O1 -w -o nome nome.c -lm`. O C gerado inclui
+`saida/nome.c` e chama `gcc -O1 -w -o saida/nome saida/nome.c -lm`. O C gerado inclui
 `runtime/cobol_rt.c`, que implementa a semântica do COBOL. O compilador
 procura o runtime ao lado do executável (`runtime/` ou `../runtime/`); a
 variável `COBOL_RUNTIME` indica outro caminho.

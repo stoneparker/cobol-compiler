@@ -10,6 +10,8 @@
 #include <libgen.h>
 #include <limits.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 static const char *fonte = "<stdin>";
 
@@ -459,6 +461,7 @@ void preprocessar(FILE *arquivo) {
 
 /* Opcoes da linha de comando (secao 5: geracao de codigo). */
 static const char *opcao_saida = NULL;  /* -o executavel */
+static const char *opcao_pasta = "saida"; /* -d pasta dos programas gerados */
 static int opcao_so_c = 0;              /* -C: gera o C e nao chama o GCC */
 static int opcao_executar = 0;          /* -x: executa o programa gerado */
 static int opcao_silencioso = 0;        /* -q: sem tabelas de analise */
@@ -488,18 +491,47 @@ static const char *localizar_runtime(void) {
 }
 
 /* Nome do executavel: -o, ou o nome do fonte sem extensao (diretorio atual). */
-static void nomes_de_saida(void) {
-  if (opcao_saida) {
+/* Cria a pasta (e as intermediarias), como mkdir -p. */
+static int criar_pasta(const char *pasta) {
+  char caminho[PATH_MAX];
+  snprintf(caminho, sizeof caminho, "%s", pasta);
+  for (char *p = caminho + 1; *p; p++) {
+    if (*p != '/') continue;
+    *p = '\0';
+    if (mkdir(caminho, 0755) != 0 && errno != EEXIST) return -1;
+    *p = '/';
+  }
+  if (mkdir(caminho, 0755) != 0 && errno != EEXIST) return -1;
+  return 0;
+}
+
+/* Programas gerados ficam em opcao_pasta (padrao: saida/). Um -o com '/'
+   indica o caminho completo e dispensa a pasta. */
+static int nomes_de_saida(void) {
+  if (opcao_saida && strchr(opcao_saida, '/')) {
     snprintf(caminho_executavel, sizeof caminho_executavel, "%s", opcao_saida);
+  } else if (opcao_saida) {
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%s/%s", opcao_pasta, opcao_saida);
   } else {
     char copia[PATH_MAX];
     snprintf(copia, sizeof copia, "%s", strcmp(fonte, "<stdin>") ? fonte : "programa");
     char *base = basename(copia);
     char *ponto = strrchr(base, '.');
     if (ponto && ponto != base) *ponto = '\0';
-    snprintf(caminho_executavel, sizeof caminho_executavel, "%s", base);
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%s/%s", opcao_pasta, base);
   }
   snprintf(caminho_c, sizeof caminho_c, "%s.c", caminho_executavel);
+  /* Cria a pasta de destino do executavel. */
+  char pasta[PATH_MAX];
+  snprintf(pasta, sizeof pasta, "%s", caminho_executavel);
+  char *barra = strrchr(pasta, '/');
+  if (!barra || barra == pasta) return 0;
+  *barra = '\0';
+  if (criar_pasta(pasta) != 0) {
+    fprintf(stderr, "%s: erro de geracao: nao foi possivel criar a pasta %s\n", fonte, pasta);
+    return 1;
+  }
+  return 0;
 }
 
 static int gerar(Programa *programa) {
@@ -510,7 +542,7 @@ static int gerar(Programa *programa) {
             "(defina COBOL_RUNTIME)\n", fonte);
     return 1;
   }
-  nomes_de_saida();
+  if (nomes_de_saida() != 0) return 1;
   fflush(stdout);
   return gerar_codigo(programa, fonte, caminho_c, opcao_so_c ? NULL : caminho_executavel, runtime);
 }
@@ -583,14 +615,17 @@ static int executar_parser(void) {
 int main(int argc, char *argv[]) {
   FILE *arquivo = stdin;
   const char *uso =
-    "Uso: %s [-o executavel] [-C] [-x] [-q] [fonte.cob]\n"
-    "  -o nome  nome do executavel (padrao: nome do fonte sem extensao)\n"
+    "Uso: %s [-d pasta] [-o executavel] [-C] [-x] [-q] [fonte.cob]\n"
+    "  -d pasta pasta dos programas gerados (padrao: saida)\n"
+    "  -o nome  nome do executavel na pasta (padrao: nome do fonte sem\n"
+    "           extensao); com '/', caminho completo\n"
     "  -C       so gera o codigo C (nome.c), sem chamar o GCC\n"
     "  -x       executa o programa logo depois de compilar\n"
     "  -q       nao imprime as tabelas das analises (so os diagnosticos)\n";
   int i = 1;
   for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
     if (!strcmp(argv[i], "-o") && i + 1 < argc) opcao_saida = argv[++i];
+    else if (!strcmp(argv[i], "-d") && i + 1 < argc) opcao_pasta = argv[++i];
     else if (!strcmp(argv[i], "-C")) opcao_so_c = 1;
     else if (!strcmp(argv[i], "-x")) opcao_executar = 1;
     else if (!strcmp(argv[i], "-q")) opcao_silencioso = 1;

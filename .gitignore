@@ -1,4 +1,4 @@
-*.cob
 *.yy.c
 /build/
 /__pycache__/
+/saida/
