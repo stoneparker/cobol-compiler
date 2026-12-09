@@ -107,7 +107,15 @@ typedef enum {
   CMD_OPEN,     /* OPEN arquivo                         */
   CMD_READ,     /* READ arquivo                         */
   CMD_WRITE,    /* WRITE arquivo (nome do ARQUIVO, ver LEIA-ME) */
-  CMD_CLOSE     /* CLOSE arquivo                        */
+  CMD_CLOSE,    /* CLOSE arquivo                        */
+  /* Aritmetica: operandos = valores lidos; destino = itens que recebem o
+     resultado. Em ADD A TO B, B esta nos dois papeis e aparece so em
+     destino. Em COMPUTE, operandos sao os da expressao (sem FUNCTION). */
+  CMD_ADD,      /* ADD a b TO c / ADD a TO b GIVING c   */
+  CMD_SUBTRACT, /* SUBTRACT a FROM b [GIVING c]         */
+  CMD_MULTIPLY, /* MULTIPLY a BY b [GIVING c]           */
+  CMD_DIVIDE,   /* DIVIDE a INTO|BY b [GIVING c] [REMAINDER r] */
+  CMD_COMPUTE   /* COMPUTE destino = expressao          */
 } TipoComando;
 
 typedef struct Comando {
@@ -115,8 +123,12 @@ typedef struct Comando {
   Posicao pos;
 
   Operando *origem;    /* MOVE: fonte (um unico operando)        */
-  Operando *destino;   /* MOVE: destinos (lista); ACCEPT: alvo   */
-  Operando *operandos; /* DISPLAY: lista de operandos            */
+  Operando *destino;   /* MOVE: destinos (lista); ACCEPT: alvo;
+                          aritmetica: itens que recebem o resultado */
+  Operando *operandos; /* DISPLAY: lista de operandos;
+                          aritmetica: valores lidos               */
+  int com_giving;      /* aritmetica: destino veio de GIVING ou
+                          REMAINDER (aceita item numerico editado) */
 
   char alvo[TAM_NOME];     /* PERFORM / GO TO: paragrafo ou secao */
   char alvo_ate[TAM_NOME]; /* PERFORM ... THRU: vazio se ausente  */

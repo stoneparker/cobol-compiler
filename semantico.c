@@ -34,6 +34,7 @@ typedef struct {
   int dig_int;          /* digitos antes do V (numerico) */
   int dig_dec;          /* digitos depois do V (numerico) */
   int com_sinal;        /* PIC iniciada por S */
+  int editado;          /* PIC editada (Z, *, ., ',', CR...): tratada como alfanumerica */
   int literal_digitos;  /* literal string formado so por digitos */
 } Tipo;
 
@@ -221,7 +222,16 @@ static int analisar_pic(const char *pic, Posicao pos, Tipo *t) {
       continue;
     }
 
-    /* Simbolos de PICTURE editada (Z, B, 0, ., ',', +, -, CR, DB...) */
+    /* Simbolos de PICTURE editada (Z, B, 0, ., ',', +, -, CR, DB...).
+       Tambem ocupam posicoes, inclusive com repeticao, como Z(5). */
+    if (!ler_repeticao(pic, i, &repeticao, &avanco, &tem_repeticao)) {
+      reportar(SEV_ERRO, pos, "PICTURE '%s': contagem de repeticao '(n)' invalida", pic);
+      return 0;
+    }
+    i += avanco;
+    if (c != 'P') { /* P e fator de escala, nao ocupa posicao */
+      t->tamanho += repeticao;
+    }
     if (!nao_suportado) {
       nao_suportado = 1;
       simbolo_nao_suportado = c;
@@ -238,6 +248,7 @@ static int analisar_pic(const char *pic, Posicao pos, Tipo *t) {
              "PICTURE '%s': simbolo '%c' nao suportado (PICTURE editada); item tratado como alfanumerico",
              pic, simbolo_nao_suportado);
     t->cat = CAT_ALFANUMERICA;
+    t->editado = 1;
     t->dig_int = t->dig_dec = 0;
     return 1;
   }
@@ -571,6 +582,18 @@ static int resolver(const Operando *op) {
 
   if (achados == 1) {
     simbolos[primeiro].usos++;
+    /* Em A OF B, B tambem e usado (como qualificador). */
+    int atual = simbolos[primeiro].pai;
+    for (const Qualificador *q = op->qualificadores; q != NULL; q = q->proximo) {
+      while (atual >= 0 && !mesmo_nome(simbolos[atual].item->nome, q->nome)) {
+        atual = simbolos[atual].pai;
+      }
+      if (atual < 0) {
+        break;
+      }
+      simbolos[atual].usos++;
+      atual = simbolos[atual].pai;
+    }
     return primeiro;
   }
   if (achados > 1) {
@@ -803,6 +826,55 @@ static void analisar_condicao(const Comando *c) {
   }
 }
 
+static const char *rotulo_aritmetico(TipoComando tipo) {
+  switch (tipo) {
+    case CMD_ADD: return "ADD";
+    case CMD_SUBTRACT: return "SUBTRACT";
+    case CMD_MULTIPLY: return "MULTIPLY";
+    case CMD_DIVIDE: return "DIVIDE";
+    case CMD_COMPUTE: return "COMPUTE";
+    default: return "?";
+  }
+}
+
+/* ADD, SUBTRACT, MULTIPLY, DIVIDE e COMPUTE: todos os nomes precisam estar
+   declarados; os valores lidos precisam ser numericos; os destinos precisam
+   ser itens numericos, ou numericos editados quando recebem o resultado de
+   GIVING, REMAINDER ou COMPUTE. */
+static void analisar_aritmetica(const Comando *c) {
+  const char *instrucao = rotulo_aritmetico(c->tipo);
+  int aceita_editado = c->com_giving || c->tipo == CMD_COMPUTE;
+  Tipo t;
+
+  for (const Operando *op = c->operandos; op != NULL; op = op->proximo) {
+    if (!tipo_do_operando(op, &t) || t.cat == CAT_NENHUMA) {
+      continue;
+    }
+    if (t.cat != CAT_NUMERICA) {
+      reportar(SEV_ERRO, op->pos, "%s: operando '%s' nao e numerico (%s)", instrucao,
+               op->texto, t.editado ? "numerico editado" : nome_categoria(t.cat));
+    }
+  }
+
+  if (c->destino == NULL) {
+    reportar(SEV_ERRO, c->pos, "%s sem item para receber o resultado", instrucao);
+  }
+  for (const Operando *d = c->destino; d != NULL; d = d->proximo) {
+    if (d->tipo != OP_IDENT) {
+      reportar(SEV_ERRO, d->pos, "%s: o resultado deve ir para um identificador, nao para o literal %s",
+               instrucao, d->texto);
+      continue;
+    }
+    if (!tipo_do_operando(d, &t) || t.cat == CAT_NENHUMA) {
+      continue;
+    }
+    if (t.cat != CAT_NUMERICA && !(t.editado && aceita_editado)) {
+      reportar(SEV_ERRO, d->pos, "%s: item '%s' que recebe o resultado nao e numerico (%s)",
+               instrucao, d->texto, t.editado ? "numerico editado" : nome_categoria(t.cat));
+    }
+  }
+}
+
 static void analisar_comandos(const Comando *c, int *tem_stop_run) {
   for (; c != NULL; c = c->proximo) {
     switch (c->tipo) {
@@ -879,6 +951,14 @@ static void analisar_comandos(const Comando *c, int *tem_stop_run) {
                    rotulo_comando(c->tipo), c->arquivo);
         }
         break;
+
+      case CMD_ADD:
+      case CMD_SUBTRACT:
+      case CMD_MULTIPLY:
+      case CMD_DIVIDE:
+      case CMD_COMPUTE:
+        analisar_aritmetica(c);
+        break;
     }
   }
 }
@@ -926,7 +1006,7 @@ static void apontar_nao_utilizados(void) {
 /* ================================================================== */
 
 static void imprimir_tabela_simbolos(void) {
-  printf("\n=== TABELA DE SIMBOLOS ===\n");
+  printf("\n=== Tabela de Simbolos ===\n");
   printf("%3s %-5s %-30s %-4s %-12s %-4s %-4s %-4s %s\n", "Idx", "Nivel", "Nome", "Pai",
          "Categoria", "Tam", "Int", "Dec", "Usos");
   printf("--- ----- ------------------------------ ---- ------------ ---- ---- ---- ----\n");

@@ -1,14 +1,30 @@
-CC     = gcc
-CFLAGS = -Wall -Wextra -std=gnu11 -g
+CC = gcc
+FLEX = flex
+CFLAGS = -O2 -Wall -Wextra -std=gnu11
+FONTES = parser.c semantico.c ast.c
+CABECALHOS = parser.h semantico.h ast.h
 
-cobol: lex.yy.c parser.c semantico.c ast.c ast.h parser.h semantico.h tokens.h
-	$(CC) $(CFLAGS) -Wno-unused-function -o $@ lex.yy.c parser.c semantico.c ast.c
+.PHONY: all
+all: build/cobol
 
-lex.yy.c: cobol.l tokens.h
-	flex cobol.l
+# Compilador: lexer (Flex) + parser + analise semantica
+build/cobol: build/lex.yy.c $(FONTES) $(CABECALHOS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. $(LDFLAGS) build/lex.yy.c $(FONTES) -o $@
 
-teste_semantico: teste_semantico.c semantico.c ast.c ast.h semantico.h
-	$(CC) $(CFLAGS) -o $@ teste_semantico.c semantico.c ast.c
+build/lex.yy.c: cobol.l
+	mkdir -p build
+	$(FLEX) -o $@ $<
 
+# Teste da analise semantica com ASTs montadas a mao (sem o parser)
+build/teste_semantico: teste_semantico.c semantico.c ast.c semantico.h ast.h
+	mkdir -p build
+	$(CC) $(CFLAGS) teste_semantico.c semantico.c ast.c -o $@
+
+.PHONY: test
+test: build/cobol build/teste_semantico
+	./build/teste_semantico > /dev/null
+	python3 tests/test_parser.py
+
+.PHONY: clean
 clean:
-	rm -f cobol teste_semantico lex.yy.c
+	rm -rf build

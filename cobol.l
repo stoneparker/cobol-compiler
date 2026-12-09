@@ -4,6 +4,7 @@
 #include <string.h>
 #include <strings.h>
 #include "parser.h"
+#include "semantico.h"
 
 static const char *fonte = "<stdin>";
 
@@ -483,13 +484,26 @@ static int executar_parser(void) {
   int coluna = tamanho_texto ? coluna_de_origem[tamanho_texto - 1] + 1 : 1;
   tokens[total] = (TokenCobol){0, "", linha, coluna};
   int resultado = 1;
+  Programa *programa = NULL;
   printf("\n=== ANALISE SINTATICA ===\n");
   if (quantidade_de_erros) {
     printf("Nao executada: %d erro(s) lexico(s) encontrado(s). "
            "Corrija-os para analisar as divisoes.\n", quantidade_de_erros);
   } else {
     fflush(stdout);
-    resultado = analisar_sintaxe(tokens, fonte);
+    resultado = analisar_sintaxe(tokens, fonte, &programa);
+  }
+
+  /* Secao 4: so roda sobre um programa sintaticamente valido. Erros E ou S
+     tornam o codigo de saida 1 (secao 6: a compilacao falha). */
+  printf("\n=== ANALISE SEMANTICA ===\n");
+  if (resultado != 0) {
+    printf("Nao executada: o fonte tem erros %s.\n",
+           quantidade_de_erros ? "lexicos" : "sintaticos");
+  } else {
+    fflush(stdout);
+    ResultadoSemantico semantica = analisar_semantica(programa, 1);
+    if (semantico_houve_erros(semantica)) resultado = 1;
   }
   free(tokens);
   free(lexemas);

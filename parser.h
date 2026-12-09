@@ -1,6 +1,8 @@
 #ifndef PARSER_COBOL_H
 #define PARSER_COBOL_H
 
+#include "ast.h"
+
 enum Token {
   IDENTIFICATION = 258,
   ENVIRONMENT,
@@ -44,6 +46,8 @@ typedef struct {
 } TokenCobol;
 
 int palavra_sintatica(const char *texto);
-int analisar_sintaxe(const TokenCobol *tokens, const char *arquivo);
+/* Analise sintatica. Em caso de sucesso devolve 0 e a AST em *programa
+   (entrada da analise semantica); em caso de erro devolve 1. */
+int analisar_sintaxe(const TokenCobol *tokens, const char *arquivo, Programa **programa);
 
 #endif
