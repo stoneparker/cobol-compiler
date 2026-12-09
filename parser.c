@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "origem.h"
 
 #include <ctype.h>
 #include <setjmp.h>
@@ -147,7 +148,7 @@ static int aceitar(Parser *p, const char *texto) {
 static void erro(Parser *p, const char *esperado) {
   const TokenCobol *t = p->token;
   fprintf(stderr, "%s:%d:%d: erro sintatico: esperado %s, encontrado %s%s%s\n",
-          p->arquivo, t->linha, t->coluna, esperado, t->tipo ? "'" : "",
+          origem_arquivo(t->linha), origem_linha(t->linha), t->coluna, esperado, t->tipo ? "'" : "",
           t->tipo ? t->texto : "fim do arquivo", t->tipo ? "'" : "");
   longjmp(p->erro, 1);
 }
@@ -179,7 +180,7 @@ static void destino(Parser *p) {
 static void aviso(Parser *p, const TokenCobol *t, const char *formato, ...) {
   va_list args;
   va_start(args, formato);
-  fprintf(stderr, "%s:%d:%d: aviso: ", p->arquivo, t->linha, t->coluna);
+  fprintf(stderr, "%s:%d:%d: aviso: ", origem_arquivo(t->linha), origem_linha(t->linha), t->coluna);
   vfprintf(stderr, formato, args);
   fputc('\n', stderr);
   va_end(args);
@@ -1001,7 +1002,19 @@ static void posicao_tela(Parser *p) {
 }
 
 /* EVALUATE: sujeito (ou objeto de WHEN quando "quando" != 0). */
-static Objeto *objeto_evaluate(Parser *p, int quando) {
+/* WHEN que comeca por operador ou teste de classe (WHEN LESS 18, WHEN > 5,
+   WHEN IS NOT NUMERIC): condicao parcial, completada com o sujeito. Aceito
+   como no GnuCOBOL, porque fontes reais usam (ex.: CAD0002A). */
+static int condicao_parcial(Parser *p) {
+  if (eh_comparador(p->token) || atual(p, "IS")) return 1;
+  if (!atual(p, "NOT")) return classe_atual(p, 0);
+  p->token++;
+  int sim = eh_comparador(p->token) || atual(p, "IS") || classe_atual(p, 1);
+  p->token--;
+  return sim;
+}
+
+static Objeto *objeto_evaluate(Parser *p, int quando, const Objeto *sujeito) {
   Objeto *o = ast_alocar(sizeof *o);
   if (quando && aceitar(p, "ANY")) {
     o->tipo = OBJ_QUALQUER;
@@ -1013,6 +1026,12 @@ static Objeto *objeto_evaluate(Parser *p, int quando) {
   }
   if (aceitar(p, "FALSE")) {
     o->tipo = OBJ_FALSO;
+    return o;
+  }
+  if (quando && sujeito && sujeito->tipo == OBJ_VALOR && condicao_parcial(p)) {
+    Abreviacao ab = {0};
+    o->tipo = OBJ_COND;
+    o->cond = relacao(p, sujeito->de, &ab, p->token);
     return o;
   }
   Cond *c = condicao(p);
@@ -1039,7 +1058,7 @@ static void verificar_objeto(Comando *c, const Objeto *o) {
 
 static void evaluate(Parser *p, Comando *c) {
   do {
-    Objeto *o = objeto_evaluate(p, 0);
+    Objeto *o = objeto_evaluate(p, 0, NULL);
     verificar_objeto(c, o);
     AST_ANEXAR(c->sujeitos, o);
   } while (aceitar(p, "ALSO"));
@@ -1049,8 +1068,10 @@ static void evaluate(Parser *p, Comando *c) {
     if (aceitar(p, "OTHER")) {
       q->outro = 1;
     } else {
+      const Objeto *sujeito = c->sujeitos;
       do {
-        Objeto *o = objeto_evaluate(p, 1);
+        Objeto *o = objeto_evaluate(p, 1, sujeito);
+        if (sujeito) sujeito = sujeito->proximo;
         verificar_objeto(c, o);
         AST_ANEXAR(q->objetos, o);
       } while (aceitar(p, "ALSO"));
@@ -1326,10 +1347,11 @@ static void instrucao(Parser *p) {
     tratamento_estouro(p, c);
     aceitar(p, "END-UNSTRING");
   } else if (aceitar(p, "CALL")) {
-    Comando *c = novo_comando(p, CMD_NAO_SUPORTADO, inicio);
+    Comando *c = novo_comando(p, CMD_CALL, inicio);
     Expr *programa = operando(p);
     snprintf(c->texto, sizeof c->texto, "CALL %s",
              programa->texto ? programa->texto : "");
+    c->expr = programa;
     if (programa->tipo != EX_STR) verificar_expr(c, programa);
     if (aceitar(p, "USING")) {
       do {
@@ -1395,7 +1417,9 @@ static void instrucao(Parser *p) {
     exigir(p, "SENTENCE");
     novo_comando(p, CMD_PROXIMA_SENTENCA, inicio);
   } else if (aceitar(p, "GOBACK")) {
-    novo_comando(p, CMD_STOP_RUN, inicio); /* encerra o programa, como STOP RUN */
+    /* No programa principal encerra como STOP RUN; num subprograma (modulo
+       chamado por CALL) volta para quem chamou. */
+    novo_comando(p, CMD_STOP_RUN, inicio)->opcao = 1;
   } else if (aceitar(p, "CONTINUE")) {
     novo_comando(p, CMD_CONTINUE, inicio);
   } else {
@@ -1414,7 +1438,7 @@ static void cabecalho(Parser *p, const char *divisao) {
   exigir(p, "DIVISION");
   exigir(p, ".");
   area_a(p, t, "cabecalho de divisao");
-  emitir(p, 0, "%s DIVISION (linha %d)\n", divisao, t->linha);
+  emitir(p, 0, "%s DIVISION (linha %d)\n", divisao, origem_linha(t->linha));
 }
 
 static int paragrafo_identificacao(const Parser *p) {
@@ -1709,6 +1733,23 @@ static void novo_indice(Parser *p, const TokenCobol *t) {
   AST_ANEXAR(p->indices, item);
 }
 
+/* Registro especial RETURN-CODE (como no GnuCOBOL): PIC S9(9) com valor 0,
+   criado quando a PROCEDURE DIVISION o usa sem declara-lo. O STOP RUN
+   devolve seu valor como codigo de saida. */
+static void registro_especial_retorno(Parser *p) {
+  for (const ItemDados *it = p->programa->itens; it; it = it->proximo) {
+    if (!strcasecmp(it->nome, "RETURN-CODE")) return;
+  }
+  for (const TokenCobol *t = p->token; t->tipo; t++) {
+    if (!igual(t, "RETURN-CODE")) continue;
+    ItemDados *item = ast_novo_item(77, "RETURN-CODE", "S9(9)", VALOR_NUMERICO, "0", posicao(t));
+    item->valores = ast_alocar(sizeof *item->valores);
+    item->valores->de = ast_nova_expr(EX_NUM, "0", posicao(t));
+    AST_ANEXAR(p->programa->itens, item);
+    return;
+  }
+}
+
 static Uso uso_do_token(const TokenCobol *t) {
   if (!t) return USO_DISPLAY;
   if (igual(t, "COMP-3") || igual(t, "COMPUTATIONAL-3") || igual(t, "PACKED-DECIMAL"))
@@ -1898,10 +1939,18 @@ static void procedimento(Parser *p) {
   exigir(p, "DIVISION");
   area_a(p, cab, "cabecalho de divisao");
   const TokenCobol *using = p->token;
-  if (aceitar(p, "USING")) referencias(p, 0);
+  if (aceitar(p, "USING")) {
+    do {
+      if (aceitar(p, "BY")) {
+        if (!aceitar(p, "REFERENCE")) exigir(p, "VALUE");
+      }
+      AST_ANEXAR(p->programa->usando, referencia(p));
+      aceitar(p, ",");
+    } while (p->token->tipo == IDENTIFICADOR || atual(p, "BY"));
+  }
   const TokenCobol *fim_using = p->token;
   exigir(p, ".");
-  emitir(p, 0, "PROCEDURE DIVISION (linha %d)\n", cab->linha);
+  emitir(p, 0, "PROCEDURE DIVISION (linha %d)\n", origem_linha(cab->linha));
   if (fim_using > using) emitir_linha(p, 1, "", using, fim_using);
   int recuo = 1;
   while (p->token->tipo && !(atual(p, "END") && igual(p->token + 1, "PROGRAM"))) {
@@ -1913,11 +1962,11 @@ static void procedimento(Parser *p) {
       p->comandos = &par->comandos;
       if (aceitar(p, "SECTION")) {
         area_a(p, rot, "secao");
-        emitir(p, 1, "SECTION %s (linha %d)\n", rot->texto, rot->linha);
+        emitir(p, 1, "SECTION %s (linha %d)\n", rot->texto, origem_linha(rot->linha));
         recuo = 2;
       } else {
         area_a(p, rot, "paragrafo");
-        emitir(p, recuo, "PARAGRAFO %s (linha %d)\n", rot->texto, rot->linha);
+        emitir(p, recuo, "PARAGRAFO %s (linha %d)\n", rot->texto, origem_linha(rot->linha));
         r->paragrafos++;
       }
       exigir(p, ".");
@@ -1937,7 +1986,7 @@ static void procedimento(Parser *p) {
         const TokenCobol *inicio = p->token;
         instrucao(p);
         char prefixo[32];
-        snprintf(prefixo, sizeof prefixo, "[%d] ", inicio->linha);
+        snprintf(prefixo, sizeof prefixo, "[%d] ", origem_linha(inicio->linha));
         emitir_linha(p, recuo + 1, prefixo, inicio, p->token);
         r->instrucoes++;
       } while (inicio_instrucao(p));
@@ -1967,6 +2016,7 @@ int analisar_sintaxe(const TokenCobol *tokens, const char *arquivo, Programa **p
   if (atual(&p, "ENVIRONMENT")) ambiente(&p);
   if (atual(&p, "DATA")) dados(&p);
   AST_ANEXAR(p.programa->itens, p.indices);
+  registro_especial_retorno(&p);
   p.programa->virgula_decimal = p.virgula_decimal;
   procedimento(&p);
   Resumo *r = &p.resumo;

@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+#include <sys/resource.h>
 #include <time.h>
 
 /* ------------------------------------------------------------------ */
@@ -59,11 +61,42 @@ static const Atrib RT_AF = {'F', 0, 0, 0, 0, 0, NULL, 0, 0};
 static int rt_virgula;      /* DECIMAL-POINT IS COMMA */
 static int rt_erro_calculo; /* divisao por zero etc. (ON SIZE ERROR) */
 static const char *rt_programa = "programa";
+/* Arquivos de origem (fonte e copybooks): uma linha >= RT_ORIGEM_BASE
+   pertence ao arquivo rt_origens[linha / RT_ORIGEM_BASE] (ver origem.h). */
+#define RT_ORIGEM_BASE 100000
+static const char *const *rt_origens;
+static int rt_total_origens;
+
+static void rt_abortar(int linha, const char *formato, ...);
+
+/* Cada PERFORM e uma chamada de executar(); PERFORM recursivo sem fim
+   (ex.: menu que se chama de novo) estouraria a pilha do C. Antes disso,
+   a 3/4 do limite da pilha (ulimit -s), o programa para com mensagem. */
+static char *rt_base_pilha;
+static size_t rt_limite_pilha;
+
+static void rt_entrar_perform(void) {
+  char marca;
+  if (!rt_base_pilha) {
+    struct rlimit r;
+    size_t limite = 8u << 20;
+    if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur != RLIM_INFINITY) limite = r.rlim_cur;
+    if (limite > (64u << 20)) limite = 64u << 20;
+    rt_base_pilha = &marca;
+    rt_limite_pilha = limite / 4 * 3;
+  }
+  if (rt_base_pilha > &marca && (size_t)(rt_base_pilha - &marca) > rt_limite_pilha)
+    rt_abortar(0, "PERFORM aninhado demais (pilha esgotada): provavel recursao sem fim, como "
+                  "um paragrafo que faz PERFORM de si mesmo");
+}
 
 static void rt_abortar(int linha, const char *formato, ...) {
   fflush(stdout);
   fprintf(stderr, "%s: erro em tempo de execucao", rt_programa);
-  if (linha > 0) fprintf(stderr, " (linha %d do fonte)", linha);
+  if (linha >= RT_ORIGEM_BASE && linha / RT_ORIGEM_BASE < rt_total_origens)
+    fprintf(stderr, " (linha %d de %s)", linha % RT_ORIGEM_BASE, rt_origens[linha / RT_ORIGEM_BASE]);
+  else if (linha > 0)
+    fprintf(stderr, " (linha %d do fonte)", linha);
   fputs(": ", stderr);
   va_list args;
   va_start(args, formato);
@@ -728,10 +761,21 @@ static void rt_fim_linha(void) {
   fflush(stdout);
 }
 
+/* ACCEPT depois do fim da entrada padrao devolve vazio. Se o programa
+   insistir (menu em laco ou recursivo esperando uma resposta que nao vira),
+   encerra com mensagem em vez de ficar preso. */
+#define RT_MAX_ACCEPT_SEM_ENTRADA 10
+static int rt_accept_sem_entrada;
+
 static void rt_aceitar(Campo c) {
   fflush(stdout);
   char linha[4096];
-  if (!fgets(linha, sizeof linha, stdin)) linha[0] = '\0';
+  if (!fgets(linha, sizeof linha, stdin)) {
+    linha[0] = '\0';
+    if (++rt_accept_sem_entrada > RT_MAX_ACCEPT_SEM_ENTRADA)
+      rt_abortar(0, "ACCEPT sem dados: a entrada padrao terminou e o programa continua pedindo "
+                    "entrada (%d tentativas)", RT_MAX_ACCEPT_SEM_ENTRADA);
+  }
   size_t n = strcspn(linha, "\r\n");
   linha[n] = '\0';
   if (c.a->tipo == '9' || c.a->tipo == 'E') {

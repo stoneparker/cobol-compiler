@@ -15,4 +15,16 @@
 int gerar_codigo(const Programa *programa, const char *fonte, const char *arquivo_c,
                  const char *executavel, const char *runtime);
 
+/* CALL estatico. Com gerador_modulo = 1, gera um subprograma: sem main, com
+ * a funcao de entrada int COB_<PROGRAM-ID>(unsigned char **args, int n),
+ * a LINKAGE SECTION apontando para os argumentos e GOBACK voltando a quem
+ * chamou. Depois de gerar, gerador_chamada(i) lista os programas chamados
+ * com CALL 'NOME' (literal), para o compilador localizar e ligar. */
+extern int gerador_modulo;
+int gerador_total_chamadas(void);
+const char *gerador_chamada(int i);
+
+/* Liga o programa principal e os modulos num executavel (gcc ... -lm). */
+int gerador_compilar(const char *const *arquivos_c, int total, const char *executavel);
+
 #endif

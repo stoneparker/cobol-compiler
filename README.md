@@ -20,10 +20,13 @@ Sem Make:
 
 ```sh
 flex cobol.l
-gcc lex.yy.c parser.c semantico.c ast.c gerador.c -o cobol_lexer
+gcc lex.yy.c parser.c semantico.c ast.c gerador.c origem.c -o cobol_lexer
 ./cobol_lexer programa.cob
 ./saida/programa
 ```
+
+Depois de mudar o `cobol.l`, rode o `flex` de novo antes do `gcc`. Sem isso, o
+binário é montado com um `lex.yy.c` antigo.
 
 Opções do compilador:
 
@@ -34,6 +37,8 @@ Opções do compilador:
 | `-C` | gera só o código C (`nome.c`), sem chamar o GCC |
 | `-x` | executa o programa logo depois de compilar |
 | `-q` | não imprime as tabelas das análises, só os diagnósticos |
+| `-I pasta` | procura copybooks (`COPY`) e subprogramas (`CALL`) também nesta pasta (pode repetir) |
+| `-m` | gera só o C de um subprograma (módulo sem `main`); usado internamente pelo `CALL` |
 
 Exemplo: `./build/cobol -q -x tests/exemplo.cob` compila e executa em seguida.
 
@@ -56,7 +61,7 @@ stderr.
 O parser exige `IDENTIFICATION DIVISION` e `PROCEDURE DIVISION`. As divisões
 `ENVIRONMENT` e `DATA` são opcionais e seguem essa ordem. A gramática inclui
 os comandos básicos e formas de aritmética (com `ON SIZE ERROR` e `GIVING`),
-controle, arquivos, strings (`STRING`, `UNSTRING`, `INSPECT`), `CALL`,
+controle, arquivos, strings (`STRING`, `UNSTRING`, `INSPECT`), `CALL`, `COPY`,
 `SEARCH`, referência parcial (`NOME(1:3)`), funções intrínsecas e vírgula
 decimal com `DECIMAL-POINT IS COMMA`. A figura de `PIC` é um único token do
 lexer, o que permite figuras editadas como `-ZZZZZZZZZ9.99`. O comentário
@@ -92,11 +97,45 @@ A AST cobre `MOVE`, `DISPLAY`, `ACCEPT`, `PERFORM`, `GO TO`, `IF`,
 - representa constantes figurativas como literais (`ZERO` como `0`,
   `SPACES` como `" "`) e ignora operandos que não cabem na AST, como
   `FUNCTION`, expressões e `LENGTH OF`;
-- trata `GOBACK` como `STOP RUN`.
+- trata `GOBACK` como `STOP RUN` no programa principal; num subprograma
+  chamado por `CALL`, ele volta para quem chamou.
 
 O teste `teste_semantico.c` exercita a semântica com ASTs montadas à mão.
 
-A expansão de `COPY` e a geração de código pertencem às etapas seguintes.
+## COPY e diagnósticos (seção 6)
+
+`COPY nome [OF|IN biblioteca] [SUPPRESS] [REPLACING a BY b ...].` interrompe
+a leitura do arquivo atual e inclui o copybook no texto. A inclusão é feita no
+pré-processamento de formato fixo, linha a linha, então valem as mesmas
+regras de colunas, comentários e continuação. O `COPY` pode aparecer em
+qualquer divisão, inclusive dentro de outro copybook (até 16 níveis).
+
+- **Busca:** pasta do arquivo que contém o `COPY`, pastas de `-I`, pastas da
+  variável `COBCPY` (separadas por `:`) e a pasta atual. Em cada uma, o
+  compilador tenta o nome puro e as extensões `.cpy`, `.CPY`, `.cbl`, `.cob`
+  e `.copy`. Com `OF biblioteca`, também tenta `pasta/biblioteca/nome`.
+- **`REPLACING`:** aceita pseudo-texto (`==:PREFIXO:== BY ==WS==`), literais e
+  palavras. A troca respeita os limites de palavra e não altera o conteúdo de
+  literais, a não ser que o padrão seja um literal. `LEADING`/`TRAILING`
+  geram erro.
+- **Origem:** cada linha incluída guarda o arquivo e a linha de onde veio
+  (`origem.c`). Tokens, erros léxicos, sintáticos e semânticos, avisos de
+  geração e erros em tempo de execução apontam o copybook quando o problema
+  está nele. Ex.: `[E] Erro semantico em RUIM.cpy, linha 2, coluna 8: ...`.
+- **Erros de COPY** (severidade E, impedem o executável): copybook não
+  encontrado, inclusão recursiva, `COPY` sem ponto final e `REPLACING` mal
+  formado. Formato: `prog.cob:5:8: erro de COPY: copybook 'X' nao
+  encontrado (...)`.
+
+Formato dos diagnósticos por etapa:
+
+| Etapa | Formato |
+| --- | --- |
+| léxico | `arquivo: Erro lexico linha L, coluna C: ...` |
+| COPY | `arquivo:L:C: erro de COPY: ...` |
+| sintático | `arquivo:L:C: erro sintatico: ...` / `arquivo:L:C: aviso: ...` |
+| semântico | `[I\|W\|E\|S] ... em arquivo, linha L, coluna C: ...` |
+| geração | `arquivo:L:C: erro de geracao: ...` / `aviso de geracao: ...` |
 
 ## Geração de código (seção 5)
 
@@ -130,7 +169,8 @@ Tradução adotada:
   parágrafo. Também são tratados `PERFORM ... TIMES/UNTIL/VARYING ...
   AFTER`, `WITH TEST AFTER`, `PERFORM` em linha, `EXIT PERFORM/PARAGRAPH/
   SECTION/PROGRAM`, `NEXT SENTENCE`, `STOP RUN` e `GOBACK`.
-- **Condições.** `IF` e `EVALUATE` (`TRUE`, `ALSO`, `THRU`, `ANY`, `OTHER`)
+- **Condições.** `IF` e `EVALUATE` (`TRUE`, `ALSO`, `THRU`, `ANY`, `OTHER`,
+  `WHEN` parcial como `WHEN LESS 18` e `WHEN IS NOT NUMERIC`)
   com `AND/OR/NOT`, condições abreviadas (`A = 1 OR 2`), nomes de nível 88
   (vários valores e faixas, `SET ... TO TRUE`) e testes de classe
   (`NUMERIC`, `ALPHABETIC`, `POSITIVE`...).
@@ -139,6 +179,18 @@ Tradução adotada:
   DAY-OF-WEEK`. Arquivos `LINE SEQUENTIAL` (uma linha por registro) e
   `SEQUENTIAL` (registros de tamanho fixo) com `OPEN`, `READ ... INTO`, `AT
   END`, `WRITE ... FROM`, `ADVANCING`, `REWRITE`, `CLOSE` e `FILE STATUS`.
+- **CALL estático.** `CALL 'NOME' USING a b` chama o subprograma `NOME`. O
+  compilador procura `NOME.cbl`/`.cob` na pasta do fonte, nas pastas de `-I`
+  e na pasta atual. Ele gera o C desse fonte como módulo (`saida/NOME.c`,
+  função `COB_NOME`) num processo separado (`-m`) e liga tudo num executável
+  só. Subprogramas que chamam outros também funcionam. Os argumentos são
+  passados por referência e a `LINKAGE SECTION` do módulo aponta para eles.
+  A `WORKING-STORAGE` do módulo é inicializada na primeira chamada e mantida
+  entre chamadas. `GOBACK` e `EXIT PROGRAM` voltam para quem chamou.
+  `RETURN-CODE` (registro especial `S9(9)`) volta para o chamador e é o
+  código de saída do `STOP RUN`. Programa não encontrado: aviso na
+  compilação, e o `CALL` executa o `ON EXCEPTION`, se houver, ou nada. Um
+  `CALL` com o nome numa variável é ignorado com aviso.
 - **Strings e funções.** `STRING`, `UNSTRING`, `INSPECT` (`TALLYING`,
   `REPLACING`, `CONVERTING`, `BEFORE/AFTER INITIAL`), `INITIALIZE`,
   `SEARCH`/`SEARCH ALL` e funções intrínsecas (`UPPER-CASE`, `LOWER-CASE`,
@@ -147,11 +199,12 @@ Tradução adotada:
 
 Erros em tempo de execução, como subscrito fora dos limites ou arquivo
 inexistente sem `FILE STATUS`, encerram o programa com código 1 e informam a
-linha do fonte COBOL. Ex.: `PROG: erro em tempo de execucao (linha 13 do
-fonte): arquivo ARQ (dados.txt): arquivo nao encontrado (status 35)`.
+linha do fonte COBOL (ou do copybook). Ex.: `PROG: erro em tempo de execucao
+(linha 13 do fonte): arquivo ARQ (dados.txt): arquivo nao encontrado (status 35)`.
 
 Limitações conhecidas, avisadas na compilação (`arquivo:linha:coluna: aviso
-de geracao: ...`): `CALL`, `ALTER` e `START` são ignorados; arquivos
+de geracao: ...`): `CALL` com nome em variável, `ALTER` e `START` são
+ignorados; arquivos
 `INDEXED` e `RELATIVE` são tratados como sequenciais; `USAGE COMP` e `COMP-3`
 são armazenados como `DISPLAY`, então o tamanho do registro pode diferir do
 GnuCOBOL. Uma função intrínseca não suportada é erro de geração e impede o
@@ -171,6 +224,14 @@ um aviso (severidade W da seção 6) no stderr, no formato
   `77 WKS-OPCAO PIC A(01).`. A análise semântica registra isso como
   informativo (`[I]`), ou como erro se `semantico.c` for compilado com
   `-DVALUE_OBRIGATORIO`. O nível 88 continua exigindo `VALUE`.
+
+## Validação dos fontes oficiais
+
+`tests/oficial/validar.sh` compila e executa os sete fontes oficiais com
+entradas fixas. As entradas, os resultados esperados e os observados estão
+em `docs/validacao_oficiais.md`.
+`tests/oficial/rodar_coboldicas.sh` compila e executa os 83 programas do
+Coboldicas (`tests/oficial/coboldicas/`) e resume o resultado.
 
 ## Testes
 

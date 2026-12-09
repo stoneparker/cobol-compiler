@@ -1,4 +1,5 @@
 #include "semantico.h"
+#include "origem.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -419,8 +420,8 @@ static void verificar_unicidade(void) {
       }
       if (simbolos[i].pai == simbolos[j].pai && mesmo_nome(a->nome, b->nome)) {
         reportar(SEV_ERRO, b->pos,
-                 "identificador '%s' duplicado no mesmo escopo (ja declarado na linha %d)",
-                 b->nome, a->pos.linha);
+                 "identificador '%s' duplicado no mesmo escopo (ja declarado na linha %d de %s)",
+                 b->nome, origem_linha(a->pos.linha), origem_arquivo(a->pos.linha));
         break;
       }
     }
@@ -1139,8 +1140,9 @@ static void analisar_procedure(void) {
     if (p->nome[0] != '\0') {
       for (const Paragrafo *o = programa->paragrafos; o != p; o = o->proximo) {
         if (mesmo_nome(o->nome, p->nome)) {
-          reportar(SEV_ERRO, p->pos, "%s '%s' duplicado (ja declarado na linha %d)",
-                   p->eh_secao ? "secao" : "paragrafo", p->nome, o->pos.linha);
+          reportar(SEV_ERRO, p->pos, "%s '%s' duplicado (ja declarado na linha %d de %s)",
+                   p->eh_secao ? "secao" : "paragrafo", p->nome, origem_linha(o->pos.linha),
+                   origem_arquivo(o->pos.linha));
           break;
         }
       }
@@ -1203,8 +1205,8 @@ static ResultadoSemantico emitir_diagnosticos(void) {
     const Diagnostico *d = &diagnosticos[i];
 
     if (d->pos.linha > 0) {
-      fprintf(stderr, "[%c] %s linha %d, coluna %d: %s\n", letras[d->sev], rotulos[d->sev],
-              d->pos.linha, d->pos.coluna, d->msg);
+      fprintf(stderr, "[%c] %s em %s, linha %d, coluna %d: %s\n", letras[d->sev], rotulos[d->sev],
+              origem_arquivo(d->pos.linha), origem_linha(d->pos.linha), d->pos.coluna, d->msg);
     } else {
       fprintf(stderr, "[%c] %s: %s\n", letras[d->sev], rotulos[d->sev], d->msg);
     }

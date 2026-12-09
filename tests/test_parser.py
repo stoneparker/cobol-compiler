@@ -21,11 +21,19 @@ def parse(source):
                           timeout=10, check=False, cwd=SAIDA.name)
 
 
-def compilar_e_executar(source, entrada=""):
-    """Compila o fonte (formato fixo) e executa o programa gerado."""
+def fixo(source):
+    """Coloca cada linha na Area A (coluna 8) do formato fixo."""
+    return "".join(f"       {line}\n" for line in source.splitlines())
+
+
+def compilar_e_executar(source, entrada="", extras=None):
+    """Compila o fonte (formato fixo) e executa o programa gerado.
+    extras: outros arquivos (copybooks, subprogramas) na pasta do fonte."""
     pasta = Path(tempfile.mkdtemp(dir=SAIDA.name))
     fonte = pasta / "prog.cob"
-    fonte.write_text("".join(f"       {line}\n" for line in source.splitlines()))
+    fonte.write_text(fixo(source))
+    for nome, conteudo in (extras or {}).items():
+        (pasta / nome).write_text(fixo(conteudo))
     compilacao = subprocess.run([PARSER, "-q", "prog.cob"], text=True, capture_output=True,
                                 timeout=60, check=False, cwd=pasta)
     if compilacao.returncode != 0:
@@ -119,7 +127,7 @@ END PROGRAM EXEMPLO.
         self.assertIn(":5:12: aviso: nivel '77' fora da Area A", result.stderr)
         self.assertIn(":6:12: aviso: nivel '01' fora da Area A", result.stderr)
         # VALUE ausente e verificado pela analise semantica (informativo).
-        self.assertIn("[I] Info semantica linha 5, coluna 12: item 'CONTADOR' sem VALUE",
+        self.assertIn("[I] Info semantica em <stdin>, linha 5, coluna 12: item 'CONTADOR' sem VALUE",
                       result.stderr)
         self.assertNotIn("erro", result.stderr.lower())
 
@@ -490,6 +498,115 @@ FD ARQ.
         self.assertEqual(execucao.returncode, 1)
         self.assertIn("linha 13 do fonte", execucao.stderr)
         self.assertIn("status 35", execucao.stderr)
+
+
+
+class CopyECallTest(unittest.TestCase):
+    """Secao 6 (COPY) e CALL estatico entre programas."""
+
+    def test_copy_inclui_copybook(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "COPY REGISTRO.\n" + PROCEDURE +
+            "    MOVE 'ANA' TO R-NOME\n    DISPLAY R-NOME '|' R-IDADE.\n    STOP RUN.",
+            extras={"REGISTRO.cpy": "01 R.\n   05 R-NOME PIC X(5).\n"
+                                    "   05 R-IDADE PIC 9(2) VALUE 30.\n"})
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.stdout, "ANA  |30\n")
+
+    def test_copy_replacing_e_aninhado(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "COPY CAMPOS REPLACING ==:P:== BY ==WS==\n    'X' BY 'Y'.\n" +
+            PROCEDURE + "    DISPLAY WS-A WS-B.\n    STOP RUN.",
+            extras={"CAMPOS.cpy": "01 :P:-A PIC X VALUE 'X'.\nCOPY OUTRO.\n",
+                    "OUTRO.cpy": "01 :P:-B PIC 9 VALUE 7.\n"})
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.stdout, "Y7\n")
+
+    def test_copy_nao_encontrado(self):
+        compilacao, execucao, pasta = compilar_e_executar(
+            ID + DATA + "COPY FALTANDO.\n" + PROCEDURE + "    STOP RUN.")
+        self.assertEqual(compilacao.returncode, 1)
+        self.assertIsNone(execucao)
+        self.assertIn("prog.cob:5:8: erro de COPY: copybook 'FALTANDO' nao encontrado",
+                      compilacao.stderr)
+        self.assertFalse((pasta / "saida" / "prog").exists())
+
+    def test_erro_dentro_do_copybook_aponta_o_copybook(self):
+        compilacao, _, _ = compilar_e_executar(
+            ID + DATA + "COPY RUIM.\n" + PROCEDURE + "    MOVE 1 TO X.\n    STOP RUN.",
+            extras={"RUIM.cpy": "01 X PIC A(3).\n01 X PIC 9.\n"})
+        self.assertEqual(compilacao.returncode, 1)
+        self.assertIn("em RUIM.cpy, linha 2, coluna 8: identificador 'X' duplicado",
+                      compilacao.stderr)
+
+    def test_copy_recursivo(self):
+        compilacao, _, _ = compilar_e_executar(
+            ID + DATA + "COPY A.\n" + PROCEDURE + "    STOP RUN.",
+            extras={"A.cpy": "COPY B.\n", "B.cpy": "COPY A.\n"})
+        self.assertEqual(compilacao.returncode, 1)
+        self.assertIn("B.cpy:1:8: erro de COPY: inclusao recursiva do copybook", compilacao.stderr)
+
+    def test_call_com_linkage_e_return_code(self):
+        sub = ("IDENTIFICATION DIVISION.\nPROGRAM-ID. DOBRO.\nDATA DIVISION.\n"
+               "WORKING-STORAGE SECTION.\n01 CHAMADAS PIC 9 VALUE 0.\n"
+               "LINKAGE SECTION.\n01 VALOR PIC 9(3).\n01 TEXTO PIC X(5).\n"
+               "PROCEDURE DIVISION USING VALOR TEXTO.\n    ADD 1 TO CHAMADAS\n"
+               "    COMPUTE VALOR = VALOR * 2\n    MOVE 'FEITO' TO TEXTO\n"
+               "    MOVE CHAMADAS TO RETURN-CODE\n    GOBACK.\n")
+        compilacao, execucao, pasta = compilar_e_executar(
+            ID + DATA + "01 N PIC 9(3) VALUE 21.\n01 T PIC X(5).\n" + PROCEDURE +
+            "    CALL 'DOBRO' USING N T\n    DISPLAY N ' ' T ' ' RETURN-CODE\n"
+            "    CALL 'DOBRO' USING N T\n    DISPLAY N ' ' RETURN-CODE\n"
+            "    CALL 'NENHUM' ON EXCEPTION DISPLAY 'SEM NENHUM' END-CALL\n"
+            "    MOVE 0 TO RETURN-CODE\n    STOP RUN.",
+            extras={"DOBRO.cbl": sub})
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertIn("programa 'NENHUM' chamado por CALL nao encontrado", compilacao.stderr)
+        self.assertTrue((pasta / "saida" / "DOBRO.c").exists())
+        self.assertEqual(execucao.stdout,
+                         "042 FEITO +000000001\n084 +000000002\nSEM NENHUM\n")
+        self.assertEqual(execucao.returncode, 0)
+
+    def test_stop_run_devolve_return_code(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + PROCEDURE + "    MOVE 3 TO RETURN-CODE\n    STOP RUN.")
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.returncode, 3)
+
+    def test_evaluate_when_parcial(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "01 I PIC 99.\n01 X PIC XX.\n" + PROCEDURE + """    PERFORM VARYING I FROM 10 BY 5 UNTIL I > 20
+       EVALUATE I
+         WHEN LESS 15 DISPLAY I ' MENOR'
+         WHEN > 15 DISPLAY I ' MAIOR'
+         WHEN OTHER DISPLAY I ' IGUAL'
+       END-EVALUATE
+    END-PERFORM
+    MOVE 'A1' TO X
+    EVALUATE X
+      WHEN IS NOT NUMERIC DISPLAY 'NAO NUMERICO'
+    END-EVALUATE
+    STOP RUN.""")
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.stdout, "10 MENOR\n15 IGUAL\n20 MAIOR\nNAO NUMERICO\n")
+
+
+    def test_accept_sem_entrada_nao_trava(self):
+        # Menu recursivo esperando resposta com a entrada padrao encerrada.
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "01 OP PIC 9.\n" + PROCEDURE +
+            "MENU.\n    ACCEPT OP\n    IF OP NOT = 9 PERFORM MENU END-IF\n    STOP RUN.")
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.returncode, 1)
+        self.assertIn("ACCEPT sem dados", execucao.stderr)
+
+    def test_recursao_sem_fim_nao_estoura_a_pilha(self):
+        compilacao, execucao, _ = compilar_e_executar(
+            ID + DATA + "01 N PIC 9(9) VALUE 0.\n" + PROCEDURE +
+            "P1.\n    ADD 1 TO N\n    PERFORM P1.")
+        self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
+        self.assertEqual(execucao.returncode, 1)
+        self.assertIn("PERFORM aninhado demais", execucao.stderr)
 
 
 if __name__ == "__main__":

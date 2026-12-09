@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "gerador.h"
+#include "origem.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -43,6 +44,7 @@ typedef struct {
 typedef struct {
   char nome[TAM_NOME + 8];
   long tam;
+  int linkage;       /* LINKAGE SECTION: num modulo, aponta para o argumento */
 } Area;
 
 typedef struct {
@@ -59,6 +61,25 @@ static Area *areas;
 static int n_areas;
 static ArquivoGerado *arquivos;
 static int n_arquivos;
+
+/* Modulo (subprograma chamado por CALL): sem main, com ponto de entrada
+   COB_<PROGRAM-ID>; a LINKAGE SECTION aponta para os argumentos. */
+int gerador_modulo;
+static char (*chamadas)[TAM_NOME];
+static int n_chamadas;
+
+int gerador_total_chamadas(void) { return n_chamadas; }
+const char *gerador_chamada(int i) { return chamadas[i]; }
+
+/* Nome C do ponto de entrada de um programa: COB_ + letras e digitos. */
+static void nome_de_entrada(const char *programa, char *saida, size_t tamanho) {
+  size_t n = (size_t)snprintf(saida, tamanho, "COB_");
+  for (const char *s = programa; *s && n + 1 < tamanho; s++)
+    saida[n++] = isalnum((unsigned char)*s) ? (char)toupper((unsigned char)*s) : '_';
+  saida[n] = '\0';
+}
+
+static int area_externa(int a) { return gerador_modulo && areas[a].linkage; }
 static int erros, avisos;
 static FILE *saida;
 static int contador;      /* nomes unicos de temporarios e rotulos */
@@ -72,7 +93,7 @@ static int n_paragrafos;
 
 static void diagnostico(int erro, Posicao pos, const char *formato, ...) {
   va_list args;
-  fprintf(stderr, "%s:%d:%d: %s de geracao: ", nome_fonte, pos.linha, pos.coluna,
+  fprintf(stderr, "%s:%d:%d: %s de geracao: ", origem_arquivo(pos.linha), origem_linha(pos.linha), pos.coluna,
           erro ? "erro" : "aviso");
   va_start(args, formato);
   vfprintf(stderr, formato, args);
@@ -273,6 +294,7 @@ static int nova_area(const char *nome, long tam) {
   areas = realloc(areas, (n_areas + 1) * sizeof *areas);
   snprintf(areas[n_areas].nome, sizeof areas[n_areas].nome, "%s", nome);
   areas[n_areas].tam = tam;
+  areas[n_areas].linkage = 0;
   return n_areas++;
 }
 
@@ -326,6 +348,7 @@ static void montar_dados(void) {
       }
     }
     if (area < 0) area = nova_area(it->nome, 0);
+    if (it->secao == 2) areas[area].linkage = 1;
     if (ocupa > areas[area].tam) areas[area].tam = ocupa;
     nos[i].area = area;
     nos[i].desloc = 0;
@@ -358,6 +381,19 @@ static int resolver(const char *nome, const Qualificador *q) {
     if (!strcasecmp(nos[i].item->nome, nome) && qualificacao_confere(i, q)) return i;
   }
   return -1;
+}
+
+static char *campo_do_no(int i, const Expr *e);
+
+/* STOP RUN devolve RETURN-CODE quando o programa usa esse registro. */
+static const char *codigo_de_saida(void) {
+  static char texto[160];
+  int i = resolver("RETURN-CODE", NULL);
+  if (i < 0) return "0";
+  char *c = campo_do_no(i, NULL);
+  snprintf(texto, sizeof texto, "(int)rt_inteiro(rt_valor(%s))", c);
+  free(c);
+  return texto;
 }
 
 static int resolver_expr(const Expr *e) {
@@ -1573,6 +1609,74 @@ static void arquivo_comando(const Comando *c) {
   }
 }
 
+static void gerar_comandos(const Comando *c, int topo);
+
+/* CALL 'NOME' USING a b: chama COB_NOME com os enderecos dos argumentos
+   (BY REFERENCE; literais vao numa copia). O modulo e ligado pelo
+   compilador; se nao for (programa nao encontrado), o simbolo fraco fica
+   nulo e o CALL executa o ON EXCEPTION, ou nada. */
+static void chamar(const Comando *c) {
+  if (!c->expr || c->expr->tipo != EX_STR) {
+    diagnostico(0, c->pos, "CALL com nome em variavel nao e suportado: instrucao ignorada");
+    if (c->corpo) gerar_comandos(c->corpo, 0);
+    return;
+  }
+  char nome[TAM_NOME], entrada[TAM_NOME + 8];
+  snprintf(nome, sizeof nome, "%.*s", c->expr->tamanho, c->expr->texto);
+  for (char *s = nome; *s; s++) *s = (char)toupper((unsigned char)*s);
+  nome_de_entrada(nome, entrada, sizeof entrada);
+  int nova = 1;
+  for (int i = 0; i < n_chamadas; i++) nova &= strcmp(chamadas[i], nome) != 0;
+  if (nova) {
+    chamadas = realloc(chamadas, (size_t)(n_chamadas + 1) * sizeof *chamadas);
+    snprintf(chamadas[n_chamadas++], TAM_NOME, "%s", nome);
+  }
+  linha("{ /* CALL %s */", nome);
+  recuo++;
+  linha("extern int %s(unsigned char **, int) __attribute__((weak));", entrada);
+  int n = 0;
+  for (const Expr *a = c->lidos; a; a = a->proximo, n++) {
+    char *campo = gerar_campo(a);
+    linha("Campo c%d_ = %s;", n, campo);
+    free(campo);
+    if (a->tipo != EX_REF) {
+      linha("unsigned char b%d_[c%d_.tam + 1];", n, n);
+      linha("memcpy(b%d_, c%d_.d, c%d_.tam);", n, n, n);
+      linha("c%d_.d = b%d_;", n, n);
+    }
+  }
+  char *lista = formatar("%s", n ? "" : "NULL");
+  for (int k = 0; k < n; k++) {
+    char *mais = formatar("%s%sc%d_.d", lista, k ? ", " : "", k);
+    free(lista);
+    lista = mais;
+  }
+  linha("unsigned char *a_[] = {%s};", lista);
+  free(lista);
+  linha("if (%s) {", entrada);
+  recuo++;
+  linha("int r_ = %s(a_, %d);", entrada, n);
+  int rc = resolver("RETURN-CODE", NULL);
+  if (rc >= 0) {
+    char *campo = campo_do_no(rc, NULL);
+    linha("rt_guardar(%s, RT_DEC(r_, 0), 0, 0);", campo);
+    free(campo);
+  } else {
+    linha("(void)r_;");
+  }
+  if (c->corpo_nao) gerar_comandos(c->corpo_nao, 0);
+  recuo--;
+  if (c->corpo) {
+    linha("} else {");
+    recuo++;
+    gerar_comandos(c->corpo, 0);
+    recuo--;
+  }
+  linha("}");
+  recuo--;
+  linha("}");
+}
+
 static void comando(const Comando *c) {
   switch (c->tipo) {
     case CMD_MOVE:
@@ -1621,7 +1725,11 @@ static void comando(const Comando *c) {
       break;
     }
     case CMD_STOP_RUN:
-      linha("rt_parar(0);");
+      if (gerador_modulo && c->opcao == 1) linha("longjmp(RETORNO, 1); /* GOBACK */");
+      else linha("rt_parar(%s);", codigo_de_saida());
+      break;
+    case CMD_CALL:
+      chamar(c);
       break;
     case CMD_OPEN: case CMD_CLOSE: case CMD_READ: case CMD_WRITE: case CMD_REWRITE:
       arquivo_comando(c);
@@ -1645,7 +1753,8 @@ static void comando(const Comando *c) {
         if (topo_perform) linha("goto XP%d;", pilha_perform[topo_perform - 1]);
         else diagnostico(0, c->pos, "EXIT PERFORM fora de PERFORM em linha: ignorado");
       } else if (c->opcao == SAIR_PROGRAMA) {
-        linha("rt_parar(0);");
+        if (gerador_modulo) linha("longjmp(RETORNO, 1); /* EXIT PROGRAM */");
+        else linha("rt_parar(%s);", codigo_de_saida());
       } else {
         linha(";");
       }
@@ -1762,10 +1871,13 @@ static char *campo_absoluto(int i, const char *desloc) {
 static void emitir_inicializacao(void) {
   fprintf(saida, "\nstatic void inicializar(void) {\n");
   recuo = 1;
-  for (int a = 0; a < n_areas; a++) linha("memset(A_%d, ' ', sizeof A_%d);", a, a);
+  for (int a = 0; a < n_areas; a++) {
+    if (!area_externa(a)) linha("memset(A_%d, ' ', sizeof A_%d);", a, a);
+  }
   /* 1) valores padrao dos itens elementares (WORKING-STORAGE e LINKAGE) */
   for (int i = 0; i < n_nos; i++) {
     if (!nos[i].elementar || sob_redefines(i) || nos[i].item->secao == 1) continue;
+    if (area_externa(nos[i].area)) continue;
     if (nos[i].tipo != '9' && nos[i].tipo != 'E') continue; /* espacos ja estao la */
     int lacos;
     char *d = abrir_ocorrencias(i, &lacos);
@@ -1779,6 +1891,7 @@ static void emitir_inicializacao(void) {
   for (int i = 0; i < n_nos; i++) {
     const ItemDados *it = nos[i].item;
     if (nos[i].eh88 || !it->valores || it->secao == 1) continue;
+    if (area_externa(nos[i].area)) continue;
     const Expr *v = it->valores->de;
     int lacos;
     char *d = abrir_ocorrencias(i, &lacos);
@@ -1904,6 +2017,7 @@ static void emitir_arquivos(void) {
 static void emitir_procedimentos(void) {
   fprintf(saida, "\nstatic void executar(int de, int ate) {\n");
   recuo = 1;
+  linha("rt_entrar_perform();");
   linha("switch (de) {");
   for (int i = 0; i < n_paragrafos; i++) linha("  case %d: goto P%d;", i, i);
   linha("  default: return;");
@@ -1921,11 +2035,24 @@ static void emitir_procedimentos(void) {
   fprintf(saida, "}\n");
 }
 
-static int compilar(const char *arquivo_c, const char *executavel) {
-  char *comando = formatar("gcc -O1 -w -o '%s' '%s' -lm", executavel, arquivo_c);
-  int r = system(comando);
+/* Compila o C do programa principal e os modulos chamados por CALL. */
+int gerador_compilar(const char *const *arquivos_c, int total, const char *executavel) {
+  char *comando = formatar("gcc -O1 -w -o '%s'", executavel);
+  for (int i = 0; i < total; i++) {
+    char *mais = formatar("%s '%s'", comando, arquivos_c[i]);
+    free(comando);
+    comando = mais;
+  }
+  char *final = formatar("%s -lm", comando);
   free(comando);
+  fflush(stdout);
+  int r = system(final);
+  free(final);
   return r;
+}
+
+static int compilar(const char *arquivo_c, const char *executavel) {
+  return gerador_compilar(&arquivo_c, 1, executavel);
 }
 
 int gerar_codigo(const Programa *programa, const char *fonte, const char *arquivo_c,
@@ -1935,6 +2062,7 @@ int gerar_codigo(const Programa *programa, const char *fonte, const char *arquiv
   erros = avisos = 0;
   n_nos = n_areas = n_arquivos = n_paragrafos = 0;
   contador = n_laco = topo_perform = 0;
+  n_chamadas = 0;
 
   montar_dados();
   montar_arquivos();
@@ -1960,19 +2088,74 @@ int gerar_codigo(const Programa *programa, const char *fonte, const char *arquiv
     if (arquivos[a].area < 0) arquivos[a].area = nova_area(arquivos[a].sel->nome, 1);
   }
   for (int a = 0; a < n_areas; a++) {
-    fprintf(saida, "static unsigned char A_%d[%ld]; /* %s */\n", a,
-            areas[a].tam > 0 ? areas[a].tam : 1L, areas[a].nome);
+    if (area_externa(a))
+      fprintf(saida, "static unsigned char *A_%d; /* %s (LINKAGE, %ld bytes) */\n", a,
+              areas[a].nome, areas[a].tam);
+    else
+      fprintf(saida, "static unsigned char A_%d[%ld]; /* %s */\n", a,
+              areas[a].tam > 0 ? areas[a].tam : 1L, areas[a].nome);
   }
+  if (gerador_modulo) fprintf(saida, "static jmp_buf RETORNO; /* GOBACK */\n");
   emitir_atributos();
   emitir_arquivos();
   emitir_condicoes();
   emitir_inicializacao();
   emitir_procedimentos();
-  fprintf(saida, "\nint main(void) {\n");
+  if (origem_total() > 1) {
+    /* Linhas vindas de copybooks: nomes para as mensagens de erro em tempo
+       de execucao. */
+    fprintf(saida, "\nstatic const char *const ORIGENS[] = {");
+    for (int i = 0; i < origem_total(); i++) {
+      char *s = literal_c(origem_nome(i), (int)strlen(origem_nome(i)));
+      fprintf(saida, "%s%s", i ? ", " : "", s);
+      free(s);
+    }
+    fprintf(saida, "};\n");
+  }
   char *nome = literal_c(programa->nome, (int)strlen(programa->nome));
-  fprintf(saida, "  rt_iniciar(%s, %d);\n", nome, programa->virgula_decimal);
+  if (gerador_modulo) {
+    /* Subprograma: WORKING-STORAGE inicializada na primeira chamada e
+       preservada entre chamadas; LINKAGE aponta para os argumentos. */
+    char entrada[TAM_NOME + 8];
+    nome_de_entrada(programa->nome, entrada, sizeof entrada);
+    fprintf(saida, "\nint %s(unsigned char **args, int n) {\n", entrada);
+    fprintf(saida, "  static int iniciado;\n  (void)args;\n  (void)n;\n");
+    fprintf(saida, "  if (!iniciado) {\n");
+    if (origem_total() > 1)
+      fprintf(saida, "    rt_origens = ORIGENS;\n    rt_total_origens = %d;\n", origem_total());
+    fprintf(saida, "    rt_iniciar(%s, %d);\n    inicializar();\n    iniciado = 1;\n  }\n", nome,
+            programa->virgula_decimal);
+    int k = 0;
+    for (const Expr *u = programa->usando; u; u = u->proximo, k++) {
+      int i = resolver(u->texto, u->qualificadores);
+      if (i < 0 || nos[i].item->secao != 2) {
+        diagnostico(1, u->pos, "PROCEDURE DIVISION USING: '%s' deve ser um item da LINKAGE SECTION",
+                    u->texto);
+        continue;
+      }
+      if (nos[i].pai >= 0 || nos[i].desloc != 0) {
+        diagnostico(1, u->pos, "PROCEDURE DIVISION USING: '%s' deve ser nivel 01 ou 77", u->texto);
+        continue;
+      }
+      fprintf(saida, "  if (n > %d) A_%d = args[%d];\n", k, nos[i].area, k);
+    }
+    int rc = resolver("RETURN-CODE", NULL);
+    if (rc >= 0) {
+      char *campo = campo_do_no(rc, NULL);
+      fprintf(saida, "  rt_guardar(%s, RT_DEC(0, 0), 0, 0);\n", campo);
+      free(campo);
+    }
+    fprintf(saida, "  if (!setjmp(RETORNO)) executar(0, -1);\n");
+    fprintf(saida, "  return %s;\n}\n", codigo_de_saida());
+  } else {
+    fprintf(saida, "\nint main(void) {\n");
+    if (origem_total() > 1)
+      fprintf(saida, "  rt_origens = ORIGENS;\n  rt_total_origens = %d;\n", origem_total());
+    fprintf(saida, "  rt_iniciar(%s, %d);\n", nome, programa->virgula_decimal);
+    fprintf(saida, "  inicializar();\n  executar(0, -1);\n  rt_parar(%s);\n  return 0;\n}\n",
+            codigo_de_saida());
+  }
   free(nome);
-  fprintf(saida, "  inicializar();\n  executar(0, -1);\n  rt_parar(0);\n  return 0;\n}\n");
   fclose(saida);
 
   printf("Codigo C gerado: %s (%d aviso(s), %d erro(s) de geracao)\n", arquivo_c, avisos, erros);

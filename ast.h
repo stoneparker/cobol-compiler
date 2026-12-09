@@ -289,6 +289,7 @@ typedef enum {
   CMD_INSPECT,
   CMD_SEARCH,
   CMD_REWRITE,
+  CMD_CALL,          /* CALL 'PROGRAMA' USING ...: expr = programa, lidos = argumentos */
   CMD_NAO_SUPORTADO  /* CALL, ALTER, START...: aviso na geracao */
 } TipoComando;
 
@@ -381,6 +382,7 @@ typedef struct {
   ItemDados *itens;             /* itens de dados (plano)  */
   Paragrafo *paragrafos;        /* PROCEDURE DIVISION      */
   int virgula_decimal;          /* DECIMAL-POINT IS COMMA  */
+  Expr *usando;                 /* PROCEDURE DIVISION USING (subprograma) */
 } Programa;
 
 /* ------------------------------------------------------------------ */
