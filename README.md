@@ -1,32 +1,41 @@
 # Compilador COBOL: análises léxica, sintática, semântica e geração de código
 
-O parser descendente recursivo em C recebe do lexer Flex o tipo, o lexema,
-a linha e a coluna de cada token. Ele lê fontes em formato fixo, valida as
-divisões, os cabeçalhos, as declarações e a estrutura das instruções e
-sentenças. Em caso de erro, exibe a posição original e retorna código 1.
+O parser, gerado pelo GNU Bison a partir da gramática `parser.y`, recebe do
+lexer Flex o tipo, o lexema, a linha e a coluna de cada token. Ele lê fontes
+em formato fixo, valida as divisões, os cabeçalhos, as declarações e a
+estrutura das instruções e sentenças. Em caso de erro, exibe a posição
+original e retorna código 1.
 
 ## Build e execução no WSL
 
-Com Make:
+Ferramentas (Ubuntu no WSL):
 
 ```sh
-make                      # gera build/cobol
+sudo apt install flex bison gcc
+```
+
+Build:
+
+```sh
+mkdir -p build
+bison -o build/parser.tab.c parser.y     # parser.y -> build/parser.tab.c
+flex -o build/lex.yy.c cobol.l           # cobol.l  -> build/lex.yy.c
+gcc -O2 -I. -Ibuild build/lex.yy.c build/parser.tab.c semantico.c ast.c gerador.c origem.c -o build/cobol
+```
+
+Uso e testes:
+
+```sh
 ./build/cobol programa.cob   # analisa e gera saida/programa (e saida/programa.c)
 ./saida/programa             # executa o programa compilado
-make test                 # teste da semantica e testes em Python
+gcc teste_semantico.c semantico.c ast.c origem.c -o build/teste_semantico && ./build/teste_semantico > /dev/null
+python3 tests/test_parser.py # testes de ponta a ponta (usam build/cobol)
 ```
 
-Sem Make:
-
-```sh
-flex cobol.l
-gcc lex.yy.c parser.c semantico.c ast.c gerador.c origem.c -o cobol_lexer
-./cobol_lexer programa.cob
-./saida/programa
-```
-
-Depois de mudar o `cobol.l`, rode o `flex` de novo antes do `gcc`. Sem isso, o
-binário é montado com um `lex.yy.c` antigo.
+Depois de mudar o `parser.y` ou o `cobol.l`, rode o `bison` ou o `flex` de
+novo antes do `gcc`. Sem isso, o binário é montado com um `parser.tab.c` ou
+um `lex.yy.c` antigo. O `bison` deve terminar sem avisos: a gramática declara
+os conflitos esperados com `%expect` (veja `docs/arquitetura.md`, seção 5.4).
 
 Opções do compilador:
 

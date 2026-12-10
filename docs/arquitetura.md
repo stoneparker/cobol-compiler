@@ -28,8 +28,8 @@ programa passa por seis representações diferentes:
  └──────────────────────┘
         │  TokenCobol[]  { tipo, texto, linha, coluna }   (parser.h)
         ▼
- ┌──────────────────────┐   parser.c
- │ 3. ANÁLISE SINTÁTICA │   descendente recursivo
+ ┌──────────────────────┐   parser.y (Bison)
+ │ 3. ANÁLISE SINTÁTICA │   LALR(1)
  └──────────────────────┘
         │  Programa*  (a AST, definida em ast.h)
         ▼
@@ -65,7 +65,7 @@ sai com código 1 e não cria executável (exigência da seção 6).
 | `cobol.l` | pré-processamento, lexer (Flex), opções de linha de comando, `COPY`, ligação de `CALL`, e o `main` que encadeia as etapas |
 | `origem.c/.h` | tabela "de qual arquivo veio cada linha" (fonte principal ou copybook) |
 | `parser.h` | enum dos tipos de token e `TokenCobol` (o contrato lexer → parser) |
-| `parser.c` | analisador sintático; monta a AST |
+| `parser.y` | gramática do analisador sintático (Bison), adaptador de tokens e mensagens de erro; monta a AST |
 | `ast.h`, `ast.c` | estruturas da AST (o contrato parser → semântica → gerador) e construtores `ast_novo_*` |
 | `semantico.c/.h` | análise semântica |
 | `gerador.c/.h` | tradução da AST para C e chamada do GCC |
@@ -274,7 +274,7 @@ erros em tempo de execução digam `linha 3 de COD001A.cpy`.
 ## 4. Análise léxica
 
 **Onde:** as regras Flex no `cobol.l` (entre os dois `%%`) e
-`palavra_sintatica` no `parser.c`.
+`palavra_sintatica` no `parser.y`.
 
 **Entrada:** `texto_normalizado` (via `yy_scan_string`).
 **Saída:** um vetor `TokenCobol[]` (definido em `parser.h`):
@@ -298,9 +298,10 @@ e marca o fim.
 - **Identificadores:** letras, dígitos e hífen, até 30 caracteres, sem hífen
   no início ou no fim. Violações geram erro léxico.
 - **Demais palavras reservadas** (`PIC`, `VALUE`, `TO`, `ADD`, `EVALUATE`...):
-  o Flex reconhece uma palavra, e `palavra_sintatica()` (no `parser.c`)
-  consulta a lista `reservadas[]` e devolve `RESERVADA` ou `IDENTIFICADOR`.
-  Isso mantém o lexer pequeno: o parser compara o texto (`atual(p, "TO")`).
+  o Flex reconhece uma palavra, e `palavra_sintatica()` (no `parser.y`)
+  consulta a tabela `palavras[]` e devolve `RESERVADA` ou `IDENTIFICADOR`.
+  Isso mantém o lexer pequeno: o adaptador do parser (seção 5.2) usa a
+  mesma tabela para dar a cada palavra o seu token da gramática.
 - **Literais:** numéricos (`-123.45`) e alfanuméricos (`'...'` ou `"..."`).
   Literal sem fechamento é erro léxico.
 - **Pontuação e operadores:** `.`, `,`, `;`, `(`, `)`, `:`, `=`, `<`, `>`,
@@ -328,73 +329,167 @@ contados em `quantidade_de_erros`. Se o contador não for zero, o parser
 
 ## 5. Análise sintática
 
-**Onde:** `parser.c`. **Entrada:** `TokenCobol[]`. **Saída:** `Programa*`
+**Onde:** `parser.y` (gramática do GNU Bison; o `bison` gera
+`build/parser.tab.c`). **Entrada:** `TokenCobol[]`. **Saída:** `Programa*`
 (a AST) e código 0/1.
 
-### 5.1 Técnica: descendente recursivo
+### 5.1 Técnica: Bison (LALR(1) com LAC)
 
-Há **uma função C para cada regra da gramática**, e as funções chamam umas
-às outras como a gramática manda. A regra da seção 3:
+A gramática da seção 3 é escrita quase como na especificação. A regra
 
 ```
 <Program> ::= <IdentificationDivision> [<EnvironmentDivision>] [<DataDivision>] <ProcedureDivision>
 ```
 
-vira, em `analisar_sintaxe`:
+vira, no `parser.y`:
 
-```c
-identificacao(&p);                          /* obrigatória */
-if (atual(&p, "ENVIRONMENT")) ambiente(&p); /* opcional */
-if (atual(&p, "DATA")) dados(&p);           /* opcional */
-procedimento(&p);                           /* obrigatória */
+```yacc
+programa:
+    identificacao ambiente_opt dados_opt
+      { /* indices de INDEXED BY, RETURN-CODE, virgula decimal */ }
+    procedimento
+  ;
+
+ambiente_opt: %empty | cab_ambiente configuracao_opt entrada_saida_opt ;
 ```
 
-O estado fica na struct `Parser`: `p->token` aponta o token atual. As
-primitivas usadas em todo o arquivo são:
+O Bison transforma a gramática em uma tabela LALR(1). O analisador gerado
+lê um token de antecipação e decide entre empilhar o token ou reduzir uma
+regra. Ao reduzir, executa a ação em C da regra (`{ ... }`), e é nas ações
+que a AST é montada. As ações no meio de uma regra (*mid-rule actions*)
+rodam na ordem em que o parser antigo fazia as mesmas coisas. Por exemplo,
+o comando `IF` é criado e anexado ao parágrafo assim que o verbo é lido,
+antes da condição:
 
-| Função | Faz |
+```yacc
+i_if:
+    K_IF <cmd>{ $$ = abrir(p, novo_comando(p, CMD_IF, $1)); } condicao
+      { $2->condicao = $3; verificar_cond($2, $3); }
+    then_opt { entrar(p, &$2->entao); } bloco { sair(p); } senao_opt end_if_opt
+      { fechar(p); $$ = $2; }
+  ;
+```
+
+Opções usadas (todas no topo do `parser.y`):
+
+| Opção | Para quê |
 | --- | --- |
-| `atual(p, "X")` | o token atual é `X`? (não consome) |
-| `aceitar(p, "X")` | se for `X`, consome e devolve 1; senão devolve 0 |
-| `exigir(p, "X")` | consome `X` ou dá erro "esperado X" |
-| `erro(p, "...")` | imprime `arquivo:L:C: erro sintatico: esperado ..., encontrado ...` e aborta |
-| `aviso(p, t, ...)` | aviso W que não impede a compilação (ex.: nível 01 fora da Área A) |
+| `%define api.pure full` e `%param {Parser *p}` | sem variáveis globais; o estado fica na struct `Parser` |
+| `%locations` com `api.location.type {Faixa}` | a "posição" de cada símbolo é a faixa de índices `[ini, fim]` no vetor de tokens, o que dá a linha e a coluna de qualquer parte da regra e permite reimprimir os tokens no resumo |
+| `%define parse.error custom` | a mensagem de erro é montada por `yyreport_syntax_error` (seção 5.5) |
+| `%define parse.lac full` | *lookahead correction*: o erro é detectado no token exato e a lista de tokens esperados é a correta |
+| `%expect 395` | número de conflitos shift/reduce conhecidos (seção 5.4); se mudar, o `bison` avisa |
 
-O primeiro erro sintático **para a análise**: `erro()` faz `longjmp` de
-volta para `analisar_sintaxe`, que devolve 1. Não há recuperação de erros.
+O primeiro erro sintático **para a análise**: `erro_em()` imprime a
+mensagem e faz `longjmp` de volta para `analisar_sintaxe`, que devolve 1.
+Não há recuperação de erros.
 
-### 5.2 Organização por divisão
+### 5.2 O adaptador de tokens (`yylex`)
 
-- `identificacao`: `PROGRAM-ID` e parágrafos como `AUTHOR`.
-- `ambiente`: `CONFIGURATION SECTION` (`DECIMAL-POINT IS COMMA` liga
-  `virgula_decimal`) e `FILE-CONTROL` (`selecao_arquivo` monta cada
-  `Selecao`).
-- `dados`: seções `FILE` (com `descritor_arquivo` para cada `FD`),
-  `WORKING-STORAGE`, `LOCAL-STORAGE` e `LINKAGE`. Cada declaração passa por
-  `declaracao` (nível, nome, `PIC`, `VALUE`, `OCCURS`, `REDEFINES`,
-  `USAGE`...) e vira um `ItemDados`.
-- `procedimento`: `USING`, seções, parágrafos e sentenças. Cada comando é
-  reconhecido por `instrucao`, que tem um ramo por verbo (`MOVE`, `IF`,
-  `PERFORM`, `EVALUATE`...).
+O lexer (Flex) continua igual: produz o vetor `TokenCobol[]` e entrega ao
+parser. O `yylex` do fim do `parser.y` lê esse vetor e diz ao Bison o tipo
+de cada token. Ele faz três coisas:
 
-### 5.3 Expressões e condições
+1. **Palavras reservadas por texto.** O lexer marca `TO`, `PIC`, `ADD`...
+   como `RESERVADA`. A tabela `palavras[]` dá a cada uma o seu token na
+   gramática (`K_TO`, `K_PIC`, `K_ADD`...). A mesma tabela alimenta
+   `palavra_sintatica()`, que o lexer chama para decidir entre `RESERVADA`
+   e `IDENTIFICADOR`.
+2. **Tokens contextuais.** Algumas decisões do COBOL precisam de mais de um
+   token de antecipação, e o LALR(1) só olha um. O adaptador olha os
+   vizinhos e entrega um token mais específico:
 
-- **Expressões aritméticas** (`expressao_com_precedencia`): técnica de
-  *precedence climbing*; `**` tem prioridade maior que `* /`, que tem
-  prioridade maior que `+ -`. Resultado: árvore de `Expr` (`EX_BIN`, `EX_NEG`,
-  folhas `EX_NUM`/`EX_STR`/`EX_REF`/`EX_FUNC`).
-- **Referências** (`referencia`): `NOME OF GRUPO`, subscritos `TAB(I)`,
-  referência parcial `NOME(1:3)` e `LENGTH OF`.
-- **Condições**: a cadeia `condicao → cond_ou → cond_e → cond_nao →
-  cond_primaria → relacao` dá a precedência `NOT` > `AND` > `OR`. A struct
-  `Abreviacao` implementa as condições abreviadas do COBOL: `A = 1 OR 2`
-  vira `A = 1 OR A = 2`. Nome de nível 88 e teste de classe (`IS NUMERIC`)
-  também são tratados ali.
+   | Token | Quando | Exemplo |
+   | --- | --- | --- |
+   | `T_ID_A`, `T_ID_B`, `T_INT_A`, `T_INT_B` | nome ou número seguido de `.` ou `SECTION` (rótulo), na Área A (coluna ≤ 11) ou B | `0000-PRINCIPAL.` |
+   | `K_X_DIV`, `K_X_SEC` | `DATA` seguido de `DIVISION`, `FILE` seguido de `SECTION`... | `DATA DIVISION.` |
+   | `K_NOT_CMP`, `K_NOT_CLASSE`, `K_NOT_ON`, `K_NOT_AT`... | `NOT` conforme a palavra seguinte | `NOT =`, `NOT NUMERIC`, `NOT AT END` |
+   | `K_ON_SIZE`, `K_OR_EQUAL`, `K_NEXT_SENTENCE`, `K_END_PROGRAM` | palavra seguida de outra específica | `ON SIZE ERROR`, `GREATER OR EQUAL`, `NEXT SENTENCE` |
+   | `K_ALL_ID` | `ALL` seguido de identificador | `INSPECT X TALLYING N FOR ALL Y` |
+   | `T_TIMES_ID`, `T_TIMES_NUM` | operando seguido de `TIMES` | `PERFORM P N TIMES` |
+   | `AP_COND`, `AP_EXPR` | `(` que abre subcondição ou expressão; decide pelo que segue o `)` correspondente | `(A = 1) OR B` x `(A + B) > C` |
+   | `T_NUM` | com `DECIMAL-POINT IS COMMA`, junta `5` `,` `37` em um literal | `VALUE 5,37` |
+   | `T_ANY`, `K_OBJ_TRUE`, `T_YMD`, `T_DISK`... | palavras não reservadas com papel especial só em um lugar | `WHEN ANY`, `ACCEPT D FROM DATE YYYYMMDD` |
 
-### 5.4 Duas saídas do parser
+   Os rótulos na Área A são o que encerra listas sem ponto: em
+   `MOVE A TO B C` seguido de `0100-FIM.` na linha de baixo, `0100-FIM` não é
+   mais um destino do `MOVE`. Por isso a gramática tem `referencia_x` (não
+   começa por rótulo da Área A) para continuar listas.
+3. **Texto livre.** Entradas de comentário (`AUTHOR. ...`), parágrafos como
+   `SOURCE-COMPUTER. IBM-PC.` e as cláusulas descritivas de `FD` viram um
+   único token `T_TEXTO` com a faixa de tokens que cobre. O adaptador também
+   liga `virgula_decimal` ao ver `DECIMAL-POINT IS COMMA` em `SPECIAL-NAMES`,
+   antes de ler o resto do fonte.
+
+### 5.3 Organização da gramática
+
+O `parser.y` segue a ordem do fonte:
+
+- **IDENTIFICATION**: `identificacao`, `paragrafo_ident` (`AUTHOR`...).
+- **ENVIRONMENT**: `configuracao_opt`, `paragrafo_livre`, `selecao` (cada
+  `SELECT` vira uma `Selecao`, com `ORGANIZATION`, `ACCESS`, `FILE STATUS`...).
+- **DATA**: `secao_dados`, `descritor_arquivo` (`FD`/`SD`) e `declaracao`.
+  As cláusulas (`PIC`, `VALUE`, `OCCURS`, `REDEFINES`, `USAGE`...) vêm em
+  qualquer ordem; o estado da declaração em andamento fica em `p->decl`, e
+  `fim_das_clausulas` faz as verificações do fim (nível 88 sem `VALUE`,
+  item elementar sem `PIC`, ponto final).
+- **PROCEDURE**: `item_procedimento` (seção, parágrafo, sentença),
+  `instrucao` e uma regra `i_<verbo>` por comando. Os blocos (`IF`,
+  `PERFORM` em linha, `AT END`, `WHEN`...) usam `entrar(p, &lista)` e
+  `sair(p)` para mandar os comandos aninhados para a lista certa da AST.
+- **Expressões**: `expressao` com `%left '+' '-'`, `%left '*' '/'` e
+  `%right POT` (`**`); o sinal unário vale só para o operando seguinte.
+- **Referências**: `NOME OF GRUPO`, subscritos `TAB(I)`, referência parcial
+  `NOME(1:3)`, `LENGTH OF` e funções intrínsecas (`FUNCTION F(A)(1:8)`).
+- **Condições**: `condicao → cond_ou → cond_e → cond_nao → cond_prim`, o que
+  dá a precedência `NOT` > `AND` > `OR`. A pilha `p->ab` (uma posição por
+  nível de parênteses) guarda o sujeito e o operador da última relação para
+  as condições abreviadas: `A = 1 OR 2` vira `A = 1 OR A = 2`. No `WHEN` do
+  `EVALUATE`, `cauda_parcial` aceita `WHEN > 5` e `WHEN NOT NUMERIC`,
+  completados com o sujeito.
+
+### 5.4 Conflitos esperados
+
+Os 395 conflitos shift/reduce declarados em `%expect` são todos do tipo
+"o mais interno leva" e o Bison os resolve empilhando (shift), que é o
+comportamento desejado:
+
+- `ELSE`, `END-IF`, `END-READ`, `AT END`, `ON SIZE ERROR`, `WHEN`... ficam
+  com a instrução mais interna que os aceita (o *dangling else*);
+- um bloco continua enquanto vier um verbo;
+- uma lista de operandos do `STRING` continua enquanto vier um operando;
+- `(` depois de uma referência é subscrito, `EXIT PERFORM` é uma instrução só.
+
+Não há conflitos reduce/reduce. Para ver os estados, rode
+`bison -Wcounterexamples -v parser.y` e abra o `parser.output`.
+
+### 5.5 Mensagens de erro
+
+O formato é `arquivo:L:C: erro sintatico: esperado X, encontrado 'Y'` (ou
+`encontrado fim do arquivo`). `yyreport_syntax_error` recebe do Bison a
+lista de tokens aceitos no ponto do erro, e `mensagem_de_erro` escolhe o X:
+
+- a palavra obrigatória que falta (`TO` em `MOVE A B`, `END-PERFORM`,
+  `DIVISION`...);
+- ou uma categoria: `identificador`, `identificador ou literal`, `literal`,
+  `instrucao`, `nome de paragrafo ou secao`, `comparacao ou teste de
+  classe`, `modo de abertura`...;
+- dentro de uma declaração, as verificações de `fim_das_clausulas`
+  (`clausula PIC ou subcampo`, `clausula VALUE`, `.`).
+
+Erros que dependem do valor do token (nível fora de 01-49/66/77/88, figura
+`PIC` inválida, repetição zero em `X(0)`, `OCCURS` com número não inteiro)
+são verificados nas ações e informados com `erro_em`.
+
+`aviso(p, t, ...)` emite alertas W que não impedem a compilação (ex.: nível
+01 fora da Área A).
+
+### 5.6 Duas saídas do parser
 
 1. **Impressão de depuração** no stdout (o "resultado das divisões", com
-   `[linha] comando`), acumulada em `p->resumo`.
+   `[linha] comando`), acumulada em `p->resumo` e impressa só se a análise
+   terminar sem erro. Cada linha reproduz os tokens da faixa (`@1`) da
+   instrução.
 2. **A AST**, que é a entrega para as próximas etapas (seção 6 deste guia).
 
 ---
@@ -1159,14 +1254,17 @@ Para escolher o nível, faça três perguntas em ordem:
 
 Este roteiro mostra o caminho de um recurso por todas as etapas:
 
-1. **Léxico:** se o verbo for uma palavra nova, acrescente-o a
-   `reservadas[]` no `parser.c`.
+1. **Léxico:** se o verbo for uma palavra nova, declare o token
+   (`%token <idx> K_NOVO "NOVO"`) e acrescente-o à tabela `palavras[]` no
+   `parser.y`; se for verbo, também a `eh_verbo()`.
 2. **AST:** crie `CMD_NOVO` em `TipoComando` (`ast.h`) e, se precisar,
    campos novos em `Comando`.
-3. **Sintático:** acrescente um ramo em `instrucao()`: reconheça a sintaxe
-   com `aceitar`/`exigir`, crie o nó com `novo_comando` e preencha **as duas
-   camadas** (seção 6.2). Os nomes usados vão para a semântica com
-   `para_semantica`/`verificar_expr`.
+3. **Sintático:** escreva a regra `i_novo` no `parser.y` e acrescente-a a
+   `instrucao`. Crie o nó com `novo_comando` numa ação logo depois do verbo
+   e preencha **as duas camadas** (seção 6.2). Os nomes usados vão para a
+   semântica com `para_semantica`/`verificar_expr`. Rode o `bison`: se o
+   número de conflitos mudar, confira com `-Wcounterexamples` se são do tipo
+   "o mais interno leva" antes de atualizar o `%expect`.
 4. **Semântico:** se houver regra específica, trate `CMD_NOVO` em
    `analisar_comandos`. A resolução de nomes do `verificar` já é automática.
 5. **Geração:** trate `CMD_NOVO` em `comando()` no `gerador.c`, emitindo C

@@ -19,7 +19,7 @@ repositório de origem tem conflito de merge não resolvido.
 ## Como reproduzir
 
 ```sh
-make                       # ou: flex -o build/lex.yy.c cobol.l && gcc ... (ver README)
+# build/cobol: bison, flex e gcc (comandos no README)
 tests/oficial/validar.sh   # compila e executa os sete com as entradas abaixo
 ```
 
