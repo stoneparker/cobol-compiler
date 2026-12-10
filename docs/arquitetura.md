@@ -233,22 +233,162 @@ depois de o texto ter sido reorganizado.
 
 ### 3.4 COPY (seção 6)
 
-O `COPY` é resolvido **aqui, antes do lexer**, porque ele é inclusão
-textual: o copybook passa pelas mesmas regras de colunas.
+#### O que é
 
-1. `adicionar_linha_de_codigo` procura a palavra `COPY` fora de literais
-   (`achar_copy`).
-2. O texto até o ponto final é acumulado (`continuar_copy`); o comando pode
-   ocupar várias linhas.
-3. `executar_copy` interpreta `nome [OF biblioteca] [REPLACING ...]`.
-4. `localizar_copybook` procura o arquivo: pasta do arquivo atual, `-I`,
-   `COBCPY` e pasta atual, com as extensões `.cpy`, `.cbl` e outras.
-5. `incluir_copybook` lê o copybook linha a linha com **a mesma
-   `classificar_linha`** (recursão: um copybook pode ter `COPY`).
-6. Com `REPLACING`, `aplicar_substituicoes` troca o texto no trecho recém
-   incluído de `texto_normalizado`.
+`COPY NOME.` é **copiar e colar texto**. O conteúdo do arquivo `NOME.cpy`
+(o *copybook*) entra **exatamente no lugar onde está o `COPY`**, e a linha
+do `COPY` some. Exemplo real, do `CAD0002A.cbl`:
 
-Uma pilha de arquivos abertos (`abertos_copy`) detecta inclusão recursiva.
+**Antes** (o arquivo):
+
+```cobol
+       LINKAGE SECTION.
+      * Definição da estrutura do cadastro
+       COPY COPY002A.                              ← linha 50
+
+      *SCREEN SECTION.
+       ...
+       PROCEDURE DIVISION USING COPY002A-REGISTRO.
+```
+
+**Depois do pré-processamento** (o que o lexer recebe):
+
+```cobol
+       LINKAGE SECTION.
+       01  COPY002A-HEADER.                        ← conteúdo de COPY002A.cpy
+        05  COPY002A-COD-BOOK   PIC X(08) VALUE 'COPY002A'.
+        05  COPY002A-TAM-BOOK   PIC 9(05) VALUE 02125.
+       01  COPY002A-REGISTRO.
+        05  COPY002A-QUANT-REG  PIC 9(02).
+        ...                                        ← (até o fim do copybook)
+
+       PROCEDURE DIVISION USING COPY002A-REGISTRO.
+```
+
+- **A posição decide o significado.** Aqui o `COPY` está dentro da
+  `LINKAGE SECTION`, então os campos viram dados recebidos de quem chamou
+  o programa. Em outro programa, o mesmo copybook pode cair na
+  `WORKING-STORAGE` ou na `FILE SECTION`. O copybook não sabe onde vai
+  parar. `COPY` também funciona na `PROCEDURE DIVISION`, colando comandos
+  no meio de um parágrafo.
+- **O copybook passa pelas mesmas regras do fonte:** colunas 8 a 72,
+  comentários com `*` (descartados), continuação. Por isso também precisa
+  estar em formato fixo.
+- **Um copybook não é um programa.** Ele não tem `IDENTIFICATION DIVISION`;
+  compilado sozinho, dá
+  `COPY002A.cpy:19:8: erro sintatico: esperado IDENTIFICATION, encontrado '01'`.
+  Isso está certo. Para testá-lo, compile um programa que o inclui (por
+  exemplo `saida/GRAV001A/GRAV001A.cbl`).
+- **`REPLACING`** troca palavras ao colar:
+  `COPY COPY002A REPLACING ==COPY002A== BY ==CLI==.` colaria `CLI-REGISTRO`
+  em vez de `COPY002A-REGISTRO`. Assim, o mesmo copybook pode entrar duas
+  vezes no mesmo programa sem nome duplicado.
+- **`COPY` dentro de copybook** é colado no lugar dele também.
+- **Cada linha colada lembra de onde veio**, e por isso as mensagens dizem
+  `COPY002A.cpy, linha 36` (seção 3.5).
+
+O `COPY` é resolvido **aqui, antes do lexer**, justamente porque é
+inclusão de texto: o lexer e o parser nem sabem que houve um `COPY`.
+(Não confundir com `CALL`, que chama outro programa e é tratado na
+geração de código: veja a comparação em 8.4.)
+
+#### Por que "cola no lugar" sem inserir no meio de nada
+
+O pré-processador **só anexa** ao fim do `texto_normalizado`, lendo o
+fonte em ordem. Quando encontra um `COPY`, ele pausa o arquivo atual, lê
+o copybook inteiro anexando as linhas dele e depois continua o arquivo
+original. O conteúdo fica no lugar certo porque foi lido na hora certa:
+
+```
+arquivo CAD0002A.cbl          texto_normalizado (só cresce no fim)
+─────────────────────        ─────────────────────────────────────
+linha 48  LINKAGE SECTION. ─▶ ... LINKAGE SECTION.
+linha 50  COPY COPY002A.   ─▶     ┌ pausa o CAD0002A
+                                  │ abre COPY002A.cpy, anexa linhas 19, 20, ... 36
+                                  └ fecha o copybook
+linha 52  *SCREEN...       ─▶ (comentário: nada)
+linha 70  PROCEDURE ...    ─▶ ... PROCEDURE DIVISION ...
+```
+
+#### O caminho no código (`cobol.l`)
+
+1. **`preprocessar`** lê o fonte linha a linha e entrega cada uma a
+   `classificar_linha`, que olha a coluna 7 e, se for código, chama
+   `adicionar_linha_de_codigo`.
+2. **`adicionar_linha_de_codigo`** descobre o `COPY`:
+
+   ```c
+   int inicio_copy = achar_copy(linha, coluna, ultima_coluna);   /* tem "COPY" aqui? */
+   if (!inicio_copy) {
+     adicionar_trecho_codigo(linha, coluna, ultima_coluna, numero_linha);  /* não: linha toda */
+     break;
+   }
+   adicionar_trecho_codigo(linha, coluna, inicio_copy - 1, numero_linha);  /* sim: só o que vem antes */
+   copy_ativo = 1;                                                         /* modo "lendo um COPY" */
+   ```
+
+   `achar_copy` procura a palavra `COPY` fora de literais (para
+   `DISPLAY "COPY"` não ser confundido). O próprio comando `COPY ...` não
+   vai para o texto: some.
+3. **`continuar_copy`** junta o comando até o ponto final num buffer
+   separado (`copy_texto`). O comando pode ocupar várias linhas. Um ponto
+   dentro de `"..."` ou de `==...==` não conta. Ao achar o ponto, chama
+   `executar_copy`.
+4. **`executar_copy`** interpreta
+   `COPY nome [OF|IN biblioteca] [SUPPRESS [PRINTING]] [REPLACING a BY b ...]`,
+   quebrando o texto com `proxima_parte_copy` (palavras, literais e
+   `==pseudo-texto==`). Guarda os pares do `REPLACING` em `SubstituicaoCopy`.
+5. **`localizar_copybook`** acha o arquivo: pasta de quem incluiu, pastas
+   irmãs (`../NOME/`), `-I`, `COBCPY` e pasta atual, com as extensões
+   `.cpy`, `.cbl`, `.cob` etc. Se não achar:
+   `erro de COPY: copybook 'X' nao encontrado`.
+6. **`incluir_copybook`: a colagem em si.**
+
+   ```c
+   for (int i = 0; i < profundidade_copy; i++)              /* já estou dentro deste arquivo? */
+     if (!strcmp(abertos_copy[i], real))
+       erro_copy(..., "inclusao recursiva do copybook '%s'", caminho);
+
+   int indice = origem_registrar(caminho);                   /* anota o arquivo (seção 3.5) */
+   int inicio = tamanho_texto;                               /* onde o copybook começa no texto */
+
+   while (ler_linha(arquivo, texto)) {
+     numero++;
+     classificar_linha(texto, indice * ORIGEM_BASE + numero);  /* ← COLA: a mesma função do passo 1 */
+   }
+
+   if (total_subs) aplicar_substituicoes(inicio, subs, total_subs);   /* REPLACING */
+   ```
+
+   Cada linha do copybook passa pelo mesmo `classificar_linha` das linhas
+   do fonte, e o número da linha carrega o arquivo junto. **Aqui há
+   recursão de verdade:** se o copybook tiver `COPY`, o caminho
+   `classificar_linha` → ... → `executar_copy` → `incluir_copybook` se
+   repete. A pilha `abertos_copy` impede inclusão circular (A inclui B que
+   inclui A), e `PROFUNDIDADE_MAXIMA_COPY` limita a 16 níveis.
+7. **`aplicar_substituicoes`** percorre só o trecho recém-colado (de
+   `inicio` até o fim) e faz as trocas do `REPLACING`. `casar_padrao`
+   garante que só palavras inteiras são trocadas, nunca o interior de
+   literais.
+
+Terminado o `incluir_copybook`, a execução volta ao passo 2, e o resto do
+arquivo original continua sendo lido.
+
+| Função | Papel |
+| --- | --- |
+| `adicionar_linha_de_codigo` | detecta o `COPY` e o tira do texto |
+| `achar_copy` | acha a palavra `COPY` fora de literais |
+| `continuar_copy` | junta o comando até o ponto |
+| `executar_copy` | interpreta nome, `OF`, `REPLACING` |
+| `proxima_parte_copy` | quebra o comando em partes |
+| `localizar_copybook` | acha o arquivo |
+| `incluir_copybook` | **cola**: lê o copybook com `classificar_linha` |
+| `aplicar_substituicoes` / `casar_padrao` | `REPLACING` |
+| `erro_copy` | mensagens `arquivo:L:C: erro de COPY: ...` |
+
+Para ver acontecer, compile sem `-q`. A saída mostra
+`---- COPY: inicio de .../COPY002A.cpy (linha 50 de CAD0002A.cbl) ----` e
+`---- COPY: fim de ... ----` em volta das linhas coladas.
 
 ### 3.5 Origem das linhas (`origem.c`)
 
@@ -496,6 +636,45 @@ são verificados nas ações e informados com `erro_em`.
    instrução.
 2. **A AST**, que é a entrega para as próximas etapas (seção 6 deste guia).
 
+**Como a AST sai de `analisar_sintaxe`.** O retorno da função **não** é a
+árvore: é só o status. A árvore volta pelo terceiro parâmetro, um
+ponteiro para ponteiro (`parser.h`):
+
+```c
+int analisar_sintaxe(const TokenCobol *tokens, const char *arquivo, Programa **programa);
+```
+
+| O quê | Onde | Valor |
+| --- | --- | --- |
+| deu certo? | **retorno** (`int`) | `0` = sem erros, `1` = erro sintático |
+| a árvore | **`*programa`** (parâmetro de saída) | o `Programa*` montado, ou `NULL` se houve erro |
+
+No `cobol.l` (`executar_parser`):
+
+```c
+Programa *programa = NULL;
+resultado = analisar_sintaxe(tokens, fonte, &programa);   /* passa o ENDEREÇO da variável */
+/* se resultado == 0, agora "programa" aponta para a raiz da AST */
+```
+
+No fim de `analisar_sintaxe` (`parser.y`):
+
+```c
+*programa = NULL;                     /* começa vazio */
+if (!setjmp(p->erro) && yyparse(p) == 0) {
+    ...
+    *programa = p->programa;          /* entrega a árvore pelo ponteiro */
+    resultado = 0;
+}
+return resultado;                     /* devolve só 0 ou 1 */
+```
+
+É o padrão comum em C quando uma função precisa devolver duas coisas: o
+status vai no retorno e o resultado num parâmetro de saída. O `cobol.l`
+testa `resultado` para decidir se segue (seção 10.5), e só usa `programa`
+quando deu certo. `analisar_semantica` e `gerar_codigo` seguem a mesma
+ideia: recebem a árvore e devolvem status.
+
 ---
 
 ## 6. A AST: o contrato entre as etapas
@@ -505,6 +684,76 @@ partes conversam. **O parser escreve a AST; a semântica e o gerador só
 leem.**
 
 ### 6.1 Estrutura geral
+
+#### `Programa`: a raiz
+
+O tipo `Programa` está em `ast.h`:
+
+```c
+typedef struct {
+  char nome[TAM_NOME];          /* PROGRAM-ID */
+  Posicao pos_id;               /* linha e coluna do PROGRAM-ID */
+  Selecao *selects;             /* FILE-CONTROL            */
+  DescritorArquivo *fds;        /* FD da DATA DIVISION     */
+  ItemDados *itens;             /* itens de dados (plano)  */
+  Paragrafo *paragrafos;        /* PROCEDURE DIVISION      */
+  int virgula_decimal;          /* DECIMAL-POINT IS COMMA  */
+  Expr *usando;                 /* PROCEDURE DIVISION USING (subprograma) */
+} Programa;
+```
+
+- **Construtor:** `ast_novo_programa()` em `ast.c` (aloca zerado,
+  preenche nome e posição).
+- **Quem cria:** o `parser.y`, quando a gramática reconhece o
+  `PROGRAM-ID`: `p->programa = ast_novo_programa(nome_id, POS($5));`. As
+  outras regras vão pendurando selects, itens e parágrafos nesse mesmo
+  `p->programa`.
+- **Quem entrega:** `analisar_sintaxe`, pelo parâmetro `*programa`
+  (seção 5.6).
+- **Quem lê:** `semantico.c` e `gerador.c`, que incluem `ast.h` (o
+  `parser.h` também inclui, para poder citar `Programa`).
+
+**`Programa` é a raiz, não a árvore inteira.** A árvore é tudo o que fica
+pendurado nele, por vários níveis. Como todo o resto é alcançável a partir
+da raiz, ter o `Programa*` é ter a árvore inteira, e é só isso que a
+semântica e o gerador recebem.
+
+#### A árvore de um programa pequeno
+
+Para o exemplo `SOMA` da seção 2:
+
+```
+Programa "SOMA"                                    ← raiz (Programa)
+├── itens ──▶ ItemDados WS-A ──▶ ItemDados WS-TOTAL
+└── paragrafos
+     └── Paragrafo "INICIO"                        ← (Paragrafo)
+          └── comandos
+               ├── Comando ADD                     ← (Comando, tipo CMD_ADD)
+               │    ├── lidos:  Expr WS-A
+               │    └── alvos:  Expr WS-TOTAL
+               ├── Comando IF                      ← (Comando, tipo CMD_IF)
+               │    ├── condicao: Cond ">"         ← (Cond)
+               │    │              ├── Expr WS-TOTAL
+               │    │              └── Expr 5
+               │    └── entao:
+               │         └── Comando DISPLAY
+               │              └── lidos: Expr "TOTAL: " ──▶ Expr WS-TOTAL
+               └── Comando STOP RUN
+```
+
+Duas relações aparecem aí:
+
+- **filhos (descer um nível):** o que faz disso uma árvore.
+  - comandos dentro de comandos: `IF` guarda o `THEN` em `entao` e o
+    `ELSE` em `senao`; `PERFORM` em linha e `AT END` usam `corpo`;
+    `EVALUATE` usa `quandos`. Um `IF` dentro de outro desce mais um nível;
+  - expressões: `COMPUTE X = A + B * 2` vira `Expr +` com filhos `A` e
+    `Expr *`, que tem filhos `B` e `2` (campos `esq` e `dir`);
+  - condições: `A > 1 AND B < 2` vira `Cond AND` com dois filhos `Cond`.
+- **irmãos (as setas `──▶`):** listas encadeadas pelo campo `proximo`, na
+  ordem do fonte (os comandos de um parágrafo, os itens de um `DISPLAY`).
+
+#### Visão resumida
 
 ```
 Programa
@@ -661,43 +910,186 @@ pequeno porque **toda a semântica do COBOL fica no runtime**
 (`runtime/cobol_rt.c`). O gerador só decide *onde* está cada dado e *qual
 função do runtime* chamar.
 
-### 8.1 Dados: nós, áreas e campos
+### 8.1 Dados: áreas, deslocamentos e atributos
 
-`montar_dados` refaz a hierarquia (como a semântica) num vetor de `No`. Cada
-nó ganha:
+#### A ideia
 
-- `area`: qual vetor de bytes guarda o item;
-- `desloc`: deslocamento dentro desse vetor;
-- `tam`: tamanho em bytes;
-- `tipo` (`'9'` numérico, `'X'` alfanumérico, `'A'`, `'E'` editado, `'G'`
-  grupo), `digitos`, `escala` e `sinal`.
+Em COBOL, a memória de um programa é **uma sequência de bytes**, e a
+`DATA DIVISION` só diz como fatiá-la. O gerador reproduz isso:
+
+- cada nível 01/77 vira **um vetor de bytes**, a **área**:
+  `static unsigned char A_n[tam];`;
+- um subcampo não tem vetor próprio: é **área + deslocamento**, ou seja,
+  "tantos bytes a partir da posição tal da área";
+- o tipo de cada item vem de um descritor constante, o **`Atrib`**
+  (`AT_n`), que diz *como interpretar* aqueles bytes (texto, número com
+  tantos dígitos, grupo...).
+
+`montar_dados` refaz a hierarquia (com o mesmo algoritmo da semântica) num
+vetor de `No`. Cada nó guarda `area`, `desloc`, `tam`, `tipo` (`'9'`
+numérico, `'X'` alfanumérico, `'A'` alfabético, `'E'` editado, `'G'`
+grupo), `digitos`, `escala` e `sinal`.
 
 Regras de memória:
 
-- cada 01/77 é uma **área**: `static unsigned char A_n[tam];`;
 - os registros 01 de um mesmo `FD` **compartilham** uma área (`F:arquivo`),
   como no COBOL;
-- `REDEFINES` usa a área do item redefinido;
-- um item subordinado não tem área própria, só `area + desloc`.
+- `REDEFINES` usa a área do item redefinido, com outro deslocamento;
+- os números ficam no formato `USAGE DISPLAY`, um dígito ASCII por byte (a
+  mesma representação que o COBOL grava em arquivo; detalhes em 9.3).
 
-Os números ficam no formato `USAGE DISPLAY`, um dígito ASCII por byte (a
-mesma representação que o COBOL grava em arquivo).
+#### Exemplo: o BUSCA01A
 
-Para cada item elementar o gerador emite um descritor constante:
+O fonte oficial `saida/BUSCA01A/BUSCA01A.cbl` declara:
 
-```c
-static const Atrib AT_1 = {'9', 4, 0, ...};   // tipo, dígitos, escala, sinal, PIC editada...
+```cobol
+ FD ARQUIVO-ENTRADA.
+ 01 REGISTRO-ENTRADA.
+    05 NOME   PIC X(30).
+    05 IDADE  PIC 9(02).
+    05 CPF    PIC 9(11).
+
+ WORKING-STORAGE SECTION.
+ 01 WRK-FIM-ARQUIVO     PIC X(01) VALUE 'N'.
+ 01 WRK-CPF-PROCURADO   PIC 9(11) VALUE ZEROS.
+ 01 WRK-CPF-LISTADO     PIC 9(11) VALUE ZEROS.
+ 01 WRK-CPF-ENCONTRADO  PIC X(01) VALUE 'N'.
+ 01 WRK-IND1            PIC 9(02) VALUE ZEROS.
 ```
 
-Um **campo** (`Campo`) junta tudo o que o runtime precisa para trabalhar
-com um dado:
+**1. A memória.** O C gerado reserva um vetor por nível 01:
 
 ```c
-RT_CAMPO(A_1 + 0, 4, &AT_1)    // { ponteiro para os bytes, tamanho, atributos }
+static unsigned char A_0[43]; /* F:ARQUIVO-ENTRADA  (REGISTRO-ENTRADA) */
+static unsigned char A_1[1];  /* WRK-FIM-ARQUIVO */
+static unsigned char A_2[11]; /* WRK-CPF-PROCURADO */
+static unsigned char A_3[11]; /* WRK-CPF-LISTADO */
+static unsigned char A_4[1];  /* WRK-CPF-ENCONTRADO */
+static unsigned char A_5[2];  /* WRK-IND1 */
 ```
 
-Subscritos viram `rt_indice(...)`, que confere os limites em tempo de
-execução, e a referência parcial `X(i:n)` vira `rt_parcial(...)`.
+O registro tem 30 + 2 + 11 = 43 bytes. `NOME`, `IDADE` e `CPF` **não têm
+vetor próprio**: são pedaços de `A_0`.
+
+```
+A_0:  posição  0 ........................ 29 | 30  31 | 32 .............. 42
+              └────────── NOME (30) ────────┘└IDADE(2)┘└──── CPF (11) ────┘
+              A_0 + 0                         A_0 + 30  A_0 + 32
+```
+
+**2. O `READ` enche os bytes.** O arquivo é ligado à área do `FD`:
+
+```c
+static Arquivo ARQ_0 = {.nome = "ARQUIVO-ENTRADA", .destino = "CADASTRO2.dat",
+                        .organizacao = RT_LINHA, .registro = A_0, .tam_registro = sizeof A_0};
+```
+
+A primeira linha do `CADASTRO2.dat` é
+`ANA SILVA                     3011111111111`. O `READ` (`rt_ler`) copia
+essa linha, byte a byte, para dentro de `A_0`:
+
+```
+A_0:  A N A   S I L V A   . . . (espaços até 29) | 3 0 | 1 1 1 1 1 1 1 1 1 1 1
+      └──────────── NOME ──────────────────────┘└IDADE┘└──────── CPF ──────────┘
+```
+
+O arquivo não tem separadores: só a PIC `X(30)` diz onde o nome termina.
+
+**3. Os atributos dizem como ler cada pedaço.** Os mesmos bytes `'3' '0'`
+podem ser texto ou número; quem decide é o `Atrib`:
+
+```c
+static const Atrib AT_G = {'G', 0, 0, 0, 0, 0, NULL, 0, 0};  /* qualquer grupo */
+static const Atrib AT_1 = {'X', 0, 0, 0, 0, 0, NULL, 0, 0};  /* NOME:  texto */
+static const Atrib AT_2 = {'9', 2, 0, 0, 0, 0, NULL, 0, 0};  /* IDADE: número de 2 dígitos */
+static const Atrib AT_3 = {'9', 11, 0, 0, 0, 0, NULL, 0, 0}; /* CPF:   número de 11 dígitos */
+```
+
+(O que cada posição dessas chaves significa está em 9.2.)
+
+**4. Um comando junta tudo.** `MOVE CPF TO WRK-CPF-LISTADO` (linha 75)
+vira:
+
+```c
+rt_mover(RT_CAMPO(A_3 + 0, 11, &AT_6),     /* destino: WRK-CPF-LISTADO */
+         RT_CAMPO(A_0 + 32, 11, &AT_3));   /* origem:  CPF             */
+```
+
+Cada `RT_CAMPO` monta um **`Campo`** com as três informações de que o
+runtime precisa:
+
+| | onde começa | quantos bytes | como ler |
+| --- | --- | --- | --- |
+| origem (`CPF`) | `A_0 + 32` | `11` | `AT_3`: número de 11 dígitos |
+| destino (`WRK-CPF-LISTADO`) | `A_3 + 0` | `11` | `AT_6`: número de 11 dígitos |
+
+`rt_mover` vê que os dois são numéricos, lê o valor 11111111111 da origem
+e o grava no destino.
+
+**Curiosidade:** a linha 70 é `READ ARQUIVO-ENTRADA INTO REGISTRO-ENTRADA`,
+e o registro é a própria área do arquivo. Por isso o C gerado tem um
+`rt_mover(RT_CAMPO(A_0 + 0, 43, &AT_G), RT_CAMPO(A_0 + 0, 43, &AT_G))`,
+que copia o grupo inteiro para ele mesmo. É redundante e inofensivo,
+porque o programa pediu isso.
+
+| Elemento | O que é | Exemplo |
+| --- | --- | --- |
+| `A_n` | os bytes: um vetor por nível 01/77 (ou por `FD`) | `A_0[43]` |
+| deslocamento | onde um subcampo começa dentro da área | `A_0 + 32` = `CPF` |
+| `AT_n` | como interpretar esses bytes | `AT_3` = número de 11 dígitos |
+| `AT_G` | "é um grupo: bytes crus, sem conversão" | o registro inteiro |
+| `RT_CAMPO(...)` | os três juntos, entregues ao runtime | `RT_CAMPO(A_0 + 32, 11, &AT_3)` |
+
+Subscritos entram no deslocamento por meio de `rt_indice(...)`, que confere
+os limites em tempo de execução. A referência parcial `X(i:n)` vira
+`rt_parcial(...)`, que devolve outro `Campo` mais curto.
+
+#### Por que os nomes no C são numerados (`A_0`, `AT_3`, `P2`)
+
+O gerador não usa os nomes COBOL como identificadores C, porque eles não
+são garantidamente válidos nem únicos em C:
+
+1. **Hífen:** `WS-TOTAL` não é um identificador C.
+2. **O mesmo nome em grupos diferentes**, permitido em COBOL e resolvido com
+   `OF` (seção 4 da especificação):
+   um `05 NOME` dentro de `01 CLIENTE` e outro dentro de `01 FORNECEDOR`
+   (usados como `NOME OF CLIENTE` e `NOME OF FORNECEDOR`) seriam dois
+   `NOME` no C.
+3. **`FILLER`:** um programa pode ter dezenas.
+4. **Palavras do C e do código gerado:** um item `MAIN`, `INT` ou `EXIT`,
+   ou um parágrafo `EXECUTAR`, colidiria com `main`, palavras-chave ou
+   funções do C gerado.
+5. **Maiúsculas e minúsculas:** em COBOL, `Total` e `TOTAL` são o mesmo
+   nome; em C, não.
+
+O índice da tabela de dados é sempre válido e nunca se repete, e o gerador
+não precisa de regras de tradução de nomes. O custo é a legibilidade, e por
+isso o nome original vai sempre em comentário (`A_1[4]; /* WS-TOTAL */`,
+`/* PARAGRAFO INICIO (linha 8) */`). O único nome derivado do fonte é a
+entrada de um subprograma, `COB_<PROGRAM-ID>` (seção 8.4).
+
+#### Por que não usar `struct` para os grupos
+
+Uma `struct` resolveria o caso 2 acima (`CLIENTE.NOME` e
+`FORNECEDOR.NOME`), mas o COBOL enxerga a memória como bytes, e isso não se
+encaixa bem em structs:
+
+- **`REDEFINES`** dá dois formatos aos mesmos bytes (por exemplo, uma data
+  `X(8)` redefinida como ano, mês e dia). Em C isso exige `union`, às vezes
+  sobre só um trecho do meio de um grupo.
+- **Vários 01 no mesmo `FD`** ocupam a mesma memória: seria outra `union`.
+- **O COBOL trata grupo como texto:** `MOVE CLIENTE TO LINHA`,
+  `CLIENTE(5:10)` (um pedaço que atravessa dois campos) e
+  `READ ... INTO CLIENTE` ignoram os campos e operam sobre os bytes. Com
+  struct, todos acabariam convertendo para `(unsigned char *)&CLIENTE`.
+- **Os problemas 1, 3, 4 e 5 continuam** nos nomes dos membros: dois
+  `05 FILLER` no mesmo grupo seriam membros duplicados.
+- **O runtime não ganharia nada:** ele recebe sempre ponteiro, tamanho e
+  atributos (`Campo`).
+
+Com área + deslocamento, todos esses casos usam a mesma regra:
+`REDEFINES` é outro deslocamento na mesma área, `FD` com vários registros
+é a mesma área, e referência parcial é deslocamento + tamanho.
 
 ### 8.2 Controle de fluxo: a função `executar`
 
@@ -736,23 +1128,272 @@ e `executar(0, -1)`.
   (`rt_compara_num`), alfanumérica (`rt_compara_alfa`), classe
   (`rt_classe`) ou nível 88 (`C88_n(...)`).
 
-### 8.4 CALL entre programas
+### 8.4 CALL entre programas (subprogramas)
 
-`CALL 'NOME' USING a b` vira uma chamada C para `COB_NOME(args, n)`.
-O programa chamado é compilado como **módulo**:
+#### O que acontece
 
-1. Depois de gerar o C principal, o `cobol.l` (`ligar_chamadas`) procura
-   `NOME.cbl` para cada nome que o gerador listou (`gerador_chamada(i)`).
-2. Para cada um, executa o próprio compilador em outro processo com `-m`.
-   Nesse modo o gerador não emite `main`; emite
-   `int COB_NOME(unsigned char **args, int n)`, e as áreas da
-   `LINKAGE SECTION` viram **ponteiros** para os argumentos.
-3. Todos os `.c` são passados juntos ao GCC.
+Um programa pode chamar outros com `CALL`, que chamam outros, e assim por
+diante. Todos precisam entrar no mesmo executável. Exemplo real, o
+`CAD0001A`:
 
-Usar outro processo evita reiniciar o estado global do lexer, do parser e
-da semântica (todos usam variáveis estáticas). `GOBACK` no módulo faz
-`longjmp` de volta para `COB_NOME`. Programa não encontrado é só aviso: o
-símbolo é declarado *weak*, e o `CALL` executa o `ON EXCEPTION`.
+```
+CAD0001A ──CALL──▶ PROGDATA
+         ──CALL──▶ CAD0002A
+         ──CALL──▶ LER0001A
+         ──CALL──▶ GRAV001A
+         ──CALL──▶ REL0001A ──CALL──▶ PROGDATA   (de novo)
+                            ──CALL──▶ PROGTIME   (novo)
+         ──CALL──▶ SORT001A
+```
+
+Cada programa chamado vira **um `.c` separado**, sem `main`, com uma
+função de entrada:
+
+- `CALL 'PROGDATA' USING a b` vira uma chamada C para
+  `COB_PROGDATA(args, n)`;
+- no `PROGDATA.c`, as áreas da `LINKAGE SECTION` viram **ponteiros** para
+  os argumentos recebidos;
+- `GOBACK`/`EXIT PROGRAM` fazem `longjmp` de volta para `COB_PROGDATA`;
+- a `WORKING-STORAGE` é inicializada só na primeira chamada.
+
+No fim, o GCC recebe todos os `.c` juntos. É por isso que a pasta do
+programa principal fica com vários `.c`:
+
+```
+saida/CAD0001A/
+  CAD0001A.c   ← o programa principal
+  PROGDATA.c   ← CALL 'PROGDATA'
+  CAD0002A.c   ← CALL 'CAD0002A'
+  LER0001A.c   ← CALL 'LER0001A'
+  GRAV001A.c   ← CALL 'GRAV001A'
+  REL0001A.c   ← CALL 'REL0001A'
+  CAD0001A     ← o executável (se tudo compilar)
+```
+
+**Por que um `.c` por programa:** cada programa de `CALL` é completo, com
+a sua própria `DATA DIVISION`, e um subprograma pode ser chamado por
+vários programas (o `PROGDATA` é usado pelo CAD0001A e pelo PROG024A).
+Os `.c` ficam na pasta do programa principal porque é lá que a ligação
+acontece, e assim compilar o CAD0001A não altera nada em
+`saida/CAD0002A/`. Se um subprograma falhar, o GCC nem é chamado, e os
+`.c` gerados até ali ficam na pasta sem executável.
+
+#### Não há função recursiva: há uma fila
+
+O código está no `cobol.l`, em `ligar_chamadas` e `compilar_modulo`, e
+usa uma **fila** (busca em largura):
+
+1. **A fila começa com os `CALL` do programa principal.** O gerador anota
+   cada `CALL 'X'` ao traduzir o programa, uma vez por nome
+   (`gerador_chamada(i)`):
+   `fila: [PROGDATA, CAD0002A, LER0001A, GRAV001A, REL0001A, SORT001A]`.
+2. **O laço percorre a fila do começo ao fim. Para cada nome:**
+   - **já apareceu antes?** Pula. Isso evita compilar o mesmo programa
+     duas vezes e também evita laço infinito se A chama B e B chama A:
+     ```c
+     for (int r = 0; r < q; r++) repetido |= !strcasecmp(fila[r], nome);
+     if (repetido) continue;
+     ```
+   - **`localizar_programa`** procura `NOME.cbl`/`.cob` na pasta do fonte,
+     em `../NOME/` (a pasta irmã, como `saida/PROGDATA/`), em `-I` e na
+     pasta atual. Se não achar, é só aviso: o `CALL` executará o
+     `ON EXCEPTION`, porque o símbolo `COB_NOME` é declarado *weak* e fica
+     nulo;
+   - **`compilar_modulo`** gera o `NOME.c` (abaixo), que entra na lista
+     de arquivos do GCC;
+   - **lê `NOME.chamadas`**, com os `CALL` *desse* subprograma, e põe
+     esses nomes **no fim da fila**.
+
+Com o CAD0001A:
+
+```
+processa PROGDATA   → compila; PROGDATA não chama ninguém
+processa CAD0002A   → compila
+processa LER0001A   → compila
+processa GRAV001A   → compila
+processa REL0001A   → compila; chama PROGDATA e PROGTIME → entram no fim da fila
+                      fila: [..., SORT001A, PROGDATA, PROGTIME]
+processa SORT001A   → ERRO (conflito de merge no fonte) → para tudo, return 1
+(PROGDATA de novo seria pulado como repetido; PROGTIME seria compilado)
+```
+
+Assim, chamados em qualquer profundidade entram na fila sem chamada
+recursiva em C. O limite de 64 subprogramas (`MAX_MODULOS`) protege
+contra uma fila que nunca termina.
+
+#### O compilador executa a si mesmo: um `fork` por subprograma
+
+`compilar_modulo` não traduz o subprograma no mesmo processo. Ela roda o
+**próprio compilador de novo**, como processo filho:
+
+```c
+readlink("/proc/self/exe", eu, ...);   /* caminho do próprio executável */
+fork();                                /* cria um processo filho */
+execv(eu, args);                       /* o filho vira: cobol -m -q -d pasta PROGDATA.cbl */
+waitpid(filho, &estado, 0);            /* o pai espera o filho terminar */
+```
+
+Equivale a rodar no terminal:
+
+```
+build/cobol -m -q -d saida/CAD0001A  saida/PROGDATA/PROGDATA.cbl
+```
+
+- **Um `fork` por programa diferente** da fila. Vários `CALL 'PROGDATA'`
+  no fonte ou em subprogramas diferentes levam a uma compilação só.
+- **Um de cada vez:** o pai espera (`waitpid`) antes do próximo. Não há
+  paralelismo.
+- **O filho roda o mesmo pipeline** (pré-processamento com `COPY`, léxico,
+  sintático, semântico, geração), com as diferenças das opções:
+
+| Opção | Efeito no filho |
+| --- | --- |
+| `-m` | modo subprograma: gera `COB_NOME(...)` em vez de `main`, `LINKAGE` como ponteiros, **não** chama o GCC e escreve `NOME.chamadas` em vez de compilar os chamados dele |
+| `-q` | não imprime as tabelas de cada etapa; só os diagnósticos aparecem (por isso a saída mostra os `[I]`/`[W]` dos subprogramas) |
+| `-d pasta` | grava o `.c` na pasta do programa principal |
+| `-I ...` | repassa as pastas de copybook informadas pelo usuário |
+
+- **A "recursão" de processos tem um nível só:** o filho com `-m` **não**
+  compila os programas que ele chama, só os lista no `.chamadas`. Quem
+  continua é o pai, pela fila. Nunca há um filho criando outro filho:
+
+```
+cobol CAD0001A.cbl                 (pai: tem a fila e chama o gcc no fim)
+ ├─ filho: cobol -m PROGDATA.cbl   → escreve PROGDATA.c + PROGDATA.chamadas
+ ├─ filho: cobol -m CAD0002A.cbl
+ ├─ filho: cobol -m REL0001A.cbl   → REL0001A.chamadas = "PROGDATA, PROGTIME"
+ └─ ...                              (o pai lê e põe na fila)
+```
+
+- **Por que outro processo, e não uma chamada de função:** o lexer, o
+  parser, a semântica e o gerador guardam o estado em variáveis globais
+  (`static`): o texto pré-processado, a tabela de símbolos, o contador de
+  erros. Compilar outro programa no meio de uma compilação estragaria
+  esse estado. Um processo novo começa zerado, e o sistema libera toda a
+  memória dele ao terminar.
+- **Se o filho encontrar erro,** ele sai com código 1, o pai vê no
+  `waitpid` e para com
+  `erro de geracao: o subprograma ... (CALL 'X') tem erros`.
+
+#### `CALL` e `COPY` não são a mesma coisa
+
+| | `COPY NOME` | `CALL 'NOME'` |
+| --- | --- | --- |
+| o que é | colar texto | chamar outro programa |
+| o arquivo | um trecho (copybook `.cpy`), sem divisões | um programa completo, de `IDENTIFICATION` a `PROCEDURE` |
+| quando | no pré-processamento, antes do lexer (seção 3.4) | depois de gerar o C do programa principal |
+| como | **no mesmo processo**: o texto entra no fonte | **`fork`** de um processo novo do compilador |
+| resultado | parte do mesmo `.c` | um `.c` separado (`NOME.c`) |
+| em tempo de execução | não existe mais | chamada C a `COB_NOME(...)` |
+
+### 8.5 Do C ao executável: `gerar` e `gerador_compilar`
+
+#### `gerar` (no `cobol.l`): quem coordena a última etapa
+
+O `executar_parser` só a chama se o léxico, o sintático e a semântica
+passaram sem erro:
+
+```c
+if (resultado == 0) {
+  resultado = gerar(programa);
+} else {
+  printf("\n=== GERACAO DE CODIGO ===\n"
+         "Nao executada: o fonte tem erros; nenhum executavel foi gerado.\n");
+}
+```
+
+A `gerar` não traduz nada sozinha; ela coordena:
+
+1. **Acha o runtime:** `localizar_runtime()` procura
+   `runtime/cobol_rt.c` ao lado do compilador ou em `COBOL_RUNTIME`. O C
+   gerado faz `#include` dele (9.1); sem ele, para com erro.
+2. **Decide os nomes de saída:** `nomes_de_saida()` monta `caminho_c` e
+   `caminho_executavel`. Por padrão ficam na pasta do fonte:
+   `saida/BUSCA01A/BUSCA01A.cbl` gera `saida/BUSCA01A/BUSCA01A.c` e
+   `saida/BUSCA01A/BUSCA01A`. As opções `-d` e `-o` mudam isso.
+3. **Gera o C:**
+   `gerar_codigo(programa, fonte, caminho_c, NULL, runtime)`. Aqui o
+   `gerador.c` percorre a árvore e escreve o `.c` (8.1 a 8.3). O `NULL` no
+   lugar do executável quer dizer "só escreva o C".
+4. **Daí, dois caminhos:**
+   - **modo subprograma (`-m`):** escreve `<nome>.chamadas` com os `CALL`
+     deste programa e termina (8.4);
+   - **programa principal:** `ligar_chamadas()` compila os subprogramas
+     (8.4). Com `-C`, para aqui, só com os `.c`. Senão, chama
+     `gerador_compilar()` com todos os `.c` e, se der certo, imprime
+     `Executavel gerado: ...`.
+5. **Retorno:** `0` se tudo deu certo, `1` se algum passo falhou. Vira o
+   código de saída do compilador.
+
+| Função | Onde | Faz |
+| --- | --- | --- |
+| `gerar` | `cobol.l` | coordena: runtime, nomes, C, subprogramas, GCC |
+| `gerar_codigo` | `gerador.c` | traduz a árvore para C |
+| `ligar_chamadas` / `compilar_modulo` | `cobol.l` | encontram e compilam os programas de `CALL` |
+| `gerador_compilar` | `gerador.c` | executa o `gcc` |
+
+A `gerar` fica no `cobol.l`, e não no `gerador.c`, porque mexe com coisas
+do "programa compilador": opções de linha de comando (`-d`, `-o`, `-m`,
+`-C`), caminhos de arquivo e outros processos. O `gerador.c` fica só com a
+tradução.
+
+#### `gerador_compilar` (no `gerador.c`): onde o executável nasce
+
+Ela mesma não escreve o executável. Quem escreve é o **GCC**; a função só
+monta a linha de comando e manda o sistema executá-la:
+
+```c
+int gerador_compilar(const char *const *arquivos_c, int total, const char *executavel) {
+  char *comando = formatar("gcc -O1 -w -o '%s'", executavel);     /* 1. onde gravar (-o) */
+  for (int i = 0; i < total; i++) {
+    char *mais = formatar("%s '%s'", comando, arquivos_c[i]);     /* 2. cada .c */
+    free(comando);
+    comando = mais;
+  }
+  char *final = formatar("%s -lm", comando);                      /* 3. fim do comando */
+  free(comando);
+  fflush(stdout);
+  int r = system(final);                                          /* 4. RODA o gcc aqui */
+  free(final);
+  return r;
+}
+```
+
+- A primeira linha (`-o`) diz **onde** o executável vai ficar.
+- **`system(final)` é a linha em que o executável nasce:** o sistema roda
+  o texto num shell, como se fosse digitado no terminal; o GCC compila os
+  `.c` e grava o executável no caminho do `-o`. Não existe `fopen` nem
+  `fwrite` do executável no nosso código.
+
+Para o CAD0001A, o comando montado é:
+
+```
+gcc -O1 -w -o 'saida/CAD0001A/CAD0001A' 'saida/CAD0001A/CAD0001A.c' 'saida/CAD0001A/PROGDATA.c' ... -lm
+```
+
+| Parte | Significado |
+| --- | --- |
+| `gcc` | o compilador C |
+| `-O1` | otimização leve |
+| `-w` | esconde os avisos do GCC (o C é gerado por máquina; os avisos não interessam a quem programa em COBOL) |
+| `-o 'caminho'` | **nome do executável que será criado** |
+| `'X.c' 'Y.c' ...` | os arquivos a compilar; viram um único programa |
+| `-lm` | biblioteca matemática (`pow`, `log`...), usada pelo runtime em `**` e em funções intrínsecas |
+
+As aspas simples protegem caminhos com espaço. `system` devolve o
+resultado do GCC (`0` = compilou), e a `gerar` transforma uma falha em
+`erro de geracao: o GCC nao compilou ...`. Logo abaixo, `compilar` é uma
+versão curta para um único `.c`.
+
+### 8.6 Onde existe recursão no compilador
+
+Para não confundir as três situações:
+
+| Onde | É recursão? | Proteção |
+| --- | --- | --- |
+| `COPY` dentro de copybook (3.4) | **sim**, de funções: `incluir_copybook` → `classificar_linha` → ... → `incluir_copybook` | pilha `abertos_copy` (inclusão circular) e no máximo 16 níveis |
+| subprogramas de `CALL` (8.4) | **não**: fila em `ligar_chamadas`; o compilador roda a si mesmo como processo filho, sempre com um nível só | nomes repetidos são pulados; no máximo 64 subprogramas |
+| `PERFORM` (8.2) | **sim**, em tempo de execução: cada `PERFORM` chama `executar()` no C gerado | `rt_entrar_perform` encerra antes de estourar a pilha (9.12) |
 
 ---
 
@@ -812,6 +1453,43 @@ O gerador emite um `Atrib` constante por item elementar:
 static const Atrib AT_1 = {'9', 5, 2, 1, 0, 0, NULL, 0, 0};    /* PRECO  PIC S9(3)V99 */
 static const Atrib AT_4 = {'E', 3, 0, 0, 0, 0, "-ZZ,ZZ9.99", 0, 0}; /* TELA */
 ```
+
+**Como ler essas chaves.** Em C, `{ ... }` inicializa uma struct **por
+posição**: o 1º valor vai para o 1º campo declarado, o 2º para o 2º, e
+assim por diante. Nos campos de sim/não, `0` quer dizer "não" e `1` quer
+dizer "sim"; `NULL` é o "nada" dos ponteiros. Para `PRECO PIC S9(3)V99`:
+
+| Posição | Valor | Campo | Significado |
+| --- | --- | --- | --- |
+| 1ª | `'9'` | `tipo` | numérico |
+| 2ª | `5` | `digitos` | 5 dígitos no total (3 + 2) |
+| 3ª | `2` | `escala` | 2 dígitos depois do `V` |
+| 4ª | `1` | `sinal` | tem `S` |
+| 5ª | `0` | `sinal_sep` | sinal embutido no último dígito, não em byte separado |
+| 6ª | `0` | `sinal_ini` | sinal no fim, não no início |
+| 7ª | `NULL` | `pic` | sem máscara de edição |
+| 8ª | `0` | `justificado` | sem `JUSTIFIED RIGHT` |
+| 9ª | `0` | `branco_zero` | sem `BLANK WHEN ZERO` |
+
+**O `AT_G`.** Todo programa gerado tem esta linha:
+
+```c
+static const Atrib AT_G = {'G', 0, 0, 0, 0, 0, NULL, 0, 0};
+```
+
+Ela descreve um **item de grupo**, que não tem PIC e só agrupa subcampos
+(`01 CLIENTE.` com `05 NOME` e `05 IDADE` embaixo). Só o `'G'` importa;
+os outros campos descrevem detalhes de uma PIC e ficam zerados. Um único
+`AT_G` serve para todos os grupos, porque o `Atrib` diz só *como
+interpretar* os bytes, e todo grupo é interpretado igual: como bytes crus.
+O tamanho e a posição de cada grupo vão no `Campo` de cada uso, por exemplo
+`RT_CAMPO(A_0 + 0, 43, &AT_G)`. O `'G'` faz diferença no `rt_mover`: quando
+a origem ou o destino é grupo, o `MOVE` vira cópia de bytes, sem converter
+números nem sinal, como manda o COBOL.
+
+Itens elementares, ao contrário, recebem cada um o seu `AT_n`, já que cada
+PIC é diferente. Para o exemplo completo de como os `AT_n` se combinam
+com os bytes das áreas, veja 8.1.
 
 #### `Campo`: um pedaço de memória e a sua PIC
 
@@ -1115,8 +1793,18 @@ registro são cortados.
 - Ele é incluído **como texto** em cada programa. Depois de alterá-lo, os
   programas precisam ser compilados de novo; não é preciso recompilar o
   compilador.
-- Tudo deve continuar `static`, e os nomes devem começar com `rt_`/`RT_`,
-  para não colidir com os nomes gerados (`A_n`, `AT_n`, `P0`...).
+- Tudo deve continuar `static`, e os nomes devem começar com `rt_`/`RT_`.
+  O runtime e o código gerado ficam no mesmo arquivo C. O prefixo evita
+  colisão com os nomes que o **gerador** inventa (`A_n`, `AT_n`, `C88_n`,
+  `ARQ_n`, os rótulos `P0`, `F0`, `S0`, `XP0` e a entrada `COB_<PROGRAM-ID>`)
+  e com a biblioteca do C (`exit`, `time`...).
+  Os nomes do **programa COBOL** (`WS-TOTAL`, `INICIO`...) nunca viram
+  identificadores C. O gerador troca cada item e cada parágrafo por um
+  número, e o nome original aparece só em comentários
+  (`static unsigned char A_1[4]; /* WS-TOTAL */`) e em textos de mensagem.
+  Por isso, nenhum nome COBOL colide com o runtime, mesmo um
+  `01 RT-VALOR` ou um parágrafo `MAIN`; nem precisaria, já que um nome com
+  hífen nem seria um identificador C válido.
 - Um comando novo normalmente precisa de uma função nova aqui e de uma
   chamada a ela em `comando()` no `gerador.c` (seção 11).
 
