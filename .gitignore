@@ -1,4 +1,7 @@
 *.yy.c
 /build/
 /__pycache__/
-/saida/
+# saida/<programa>/: so as entradas sao versionadas; o .c e o executavel
+# (arquivo sem extensao) sao gerados pelo compilador
+!/saida/*/*.*
+/saida/*/*.c

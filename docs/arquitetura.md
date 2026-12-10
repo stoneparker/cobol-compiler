@@ -42,14 +42,14 @@ programa passa por seis representações diferentes:
  ┌──────────────────────┐   gerador.c
  │ 5. GERAÇÃO DE CÓDIGO │   AST → C
  └──────────────────────┘
-        │  saida/programa.c  (inclui runtime/cobol_rt.c)
+        │  programa.c, na pasta do fonte  (inclui runtime/cobol_rt.c)
         ▼
  ┌──────────────────────┐   gcc
  │ 6. COMPILAÇÃO DO C   │
  └──────────────────────┘
         │
         ▼
- saida/programa  (executável)
+ programa  (executável, na pasta do fonte)
 ```
 
 Quem coordena tudo é a função `main` e a `executar_parser`, no fim do
@@ -173,7 +173,7 @@ static void executar(int de, int ate) {
 }
 ```
 
-**Execução:** `./saida/soma` imprime `TOTAL: 0010`.
+**Execução:** `./soma` imprime `TOTAL: 0010`.
 
 As seções a seguir detalham cada etapa.
 
@@ -332,6 +332,10 @@ contados em `quantidade_de_erros`. Se o contador não for zero, o parser
 **Onde:** `parser.y` (gramática do GNU Bison; o `bison` gera
 `build/parser.tab.c`). **Entrada:** `TokenCobol[]`. **Saída:** `Programa*`
 (a AST) e código 0/1.
+
+A lista completa das regras e validações, marcando o que é gramática pura do
+Bison e o que precisou do adaptador ou de verificações em ações, está em
+[`analise_sintatica.md`](analise_sintatica.md).
 
 ### 5.1 Técnica: Bison (LALR(1) com LAC)
 
@@ -753,6 +757,9 @@ símbolo é declarado *weak*, e o `CALL` executa o `ON EXCEPTION`.
 ---
 
 ## 9. Runtime (`runtime/cobol_rt.c`)
+
+A referência de cada função (parâmetros, retorno, regras e exemplos) está
+em [`runtime.md`](runtime.md). Esta seção dá a visão geral.
 
 ### 9.1 Para que serve
 
@@ -1218,7 +1225,7 @@ analisar_sintaxe() != 0                    → semântica não roda        → c
 semantico_houve_erros() (algum E ou S)     → geração não roda          → código 1
 gerar_codigo() com erros de geração        → GCC não é chamado         → código 1
 GCC falhou                                 → sem executável            → código 1
-nada disso                                 → saida/programa é criado   → código 0
+nada disso                                 → o executável é criado       → código 0
 ```
 
 Avisos (`W`) e informativos (`I`) nunca alteram esse caminho. Quando o

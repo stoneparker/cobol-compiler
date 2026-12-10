@@ -38,7 +38,7 @@ def compilar_e_executar(source, entrada="", extras=None):
                                 timeout=60, check=False, cwd=pasta)
     if compilacao.returncode != 0:
         return compilacao, None, pasta
-    execucao = subprocess.run([pasta / "saida" / "prog"], input=entrada, text=True, capture_output=True,
+    execucao = subprocess.run([pasta / "prog"], input=entrada, text=True, capture_output=True,
                               timeout=10, check=False, cwd=pasta)
     return compilacao, execucao, pasta
 
@@ -480,7 +480,7 @@ WORKING-STORAGE SECTION.
             ID + DATA + "01 A PIC 9.\n" + PROCEDURE + "    MOVE 1 TO B.\n    STOP RUN.")
         self.assertEqual(compilacao.returncode, 1)
         self.assertIsNone(execucao)
-        self.assertFalse((pasta / "saida" / "prog").exists())
+        self.assertFalse((pasta / "prog").exists())
 
     def test_erro_em_tempo_de_execucao(self):
         compilacao, execucao, _ = compilar_e_executar(ID + """ENVIRONMENT DIVISION.
@@ -529,7 +529,7 @@ class CopyECallTest(unittest.TestCase):
         self.assertIsNone(execucao)
         self.assertIn("prog.cob:5:8: erro de COPY: copybook 'FALTANDO' nao encontrado",
                       compilacao.stderr)
-        self.assertFalse((pasta / "saida" / "prog").exists())
+        self.assertFalse((pasta / "prog").exists())
 
     def test_erro_dentro_do_copybook_aponta_o_copybook(self):
         compilacao, _, _ = compilar_e_executar(
@@ -562,7 +562,7 @@ class CopyECallTest(unittest.TestCase):
             extras={"DOBRO.cbl": sub})
         self.assertEqual(compilacao.returncode, 0, compilacao.stderr)
         self.assertIn("programa 'NENHUM' chamado por CALL nao encontrado", compilacao.stderr)
-        self.assertTrue((pasta / "saida" / "DOBRO.c").exists())
+        self.assertTrue((pasta / "DOBRO.c").exists())
         self.assertEqual(execucao.stdout,
                          "042 FEITO +000000001\n084 +000000002\nSEM NENHUM\n")
         self.assertEqual(execucao.returncode, 0)

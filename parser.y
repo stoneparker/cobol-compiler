@@ -1382,7 +1382,8 @@ descritor_arquivo:
 fd_kw: K_FD | K_SD ;
 texto_opt: %empty | T_TEXTO ;
 
-nivel_tok: T_INT | T_INT_A | T_INT_B ;
+/* T_TIMES_NUM: nivel seguido de TIMES por engano (01 TIMES X), para o erro sair no TIMES. */
+nivel_tok: T_INT | T_INT_A | T_INT_B | T_TIMES_NUM ;
 
 declaracao:
     nivel_tok { iniciar_declaracao(p, $1); } corpo_declaracao
@@ -3405,7 +3406,7 @@ static const char *mensagem_de_erro(Parser *p, const yypcontext_t *ctx, int i) {
   for (int k = 0; k < n; k++) esperados[lista[k]] = 1;
 #define E(s) esperados[YYSYMBOL_##s]
   const TokenCobol *ant = i > 0 ? T(i - 1) : NULL, *ant2 = i > 1 ? T(i - 2) : NULL;
-  int verbos = E(K_DISPLAY) || E(K_MOVE);
+  int verbos = E(K_MOVE); /* DISPLAY nao serve: tambem e formato de USAGE */
 
   if (p->decl.ativa && esperados[YYTRANSLATE('.')]) return falta_na_declaracao(p, i);
   if (p->n_ab > 0 && esperados[YYTRANSLATE(')')] && E(K_OR)) {

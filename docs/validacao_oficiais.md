@@ -1,17 +1,19 @@
 # Validação dos fontes oficiais
 
 Data: 09/12/2026. Ambiente: WSL (Linux 6.18), GCC, Flex.
-Fontes em `tests/oficial/`, mantidos como foram recebidos. Eles são idênticos
-aos do repositório https://github.com/Coboldicas/codigo_fonte_cobol.
+Cada fonte fica em `saida/<programa>/<programa>.cbl`, mantido como foi
+recebido. Os fontes são idênticos aos do repositório
+https://github.com/Coboldicas/codigo_fonte_cobol.
 
-Também estão em `tests/oficial/`, copiados sem alteração do mesmo repositório,
-os arquivos de que os fontes oficiais dependem (não fazem parte dos sete):
+Também estão em `saida/`, cada um na sua pasta e copiados sem alteração do
+mesmo repositório, os arquivos de que os fontes oficiais dependem (não
+fazem parte dos sete):
 
 - `COPY002A.cpy`: copybook do `CAD0002A`;
 - `COD001A.cpy`: copybook do `PROG024A`;
 - `PROGDATA.cbl`: subprograma chamado pelo `PROG024A` com `CALL 'PROGDATA'`.
 
-`tests/chamadores/CHAMA02.cbl` é um chamador mínimo, escrito para o teste. O
+`saida/CHAMA02/CHAMA02.cbl` é um chamador mínimo, escrito para o teste. O
 `CAD0002A` é um subprograma (`LINKAGE SECTION`, `PROCEDURE DIVISION USING`,
 `GOBACK`). O chamador original dele, `CAD0001A`, depende do `SORT001A`, que no
 repositório de origem tem conflito de merge não resolvido.
@@ -20,7 +22,7 @@ repositório de origem tem conflito de merge não resolvido.
 
 ```sh
 # build/cobol: bison, flex e gcc (comandos no README)
-tests/oficial/validar.sh   # compila e executa os sete com as entradas abaixo
+tests/validar.sh   # compila e executa os sete com as entradas abaixo
 ```
 
 O script cria uma pasta temporária com os `.dat` de entrada, compila cada
@@ -181,20 +183,29 @@ DEVOLVER  |09/12/2026|00001|DOM CASMURRO                            |MACHADO DE 
 
 ## Corpus do Coboldicas
 
-Os fontes do repositório estão em `tests/oficial/coboldicas/`: 82 `.cbl`, 1
-`.cob` e 2 copybooks `.cpy`, copiados sem alteração do commit `1ffb3bf`
+Os fontes do repositório estão em `saida/<programa>/`, uma pasta por fonte:
+82 `.cbl`, 1 `.cob` e 2 copybooks `.cpy`, copiados sem alteração do commit `1ffb3bf`
 (23/06/2026). Ficaram de fora o que o compilador não usa: `README.md`,
 `.gitignore`, o banner `.png`, o mapa CICS `.bms` e os quatro `.jcl` de
-mainframe. Os copybooks e os subprogramas chamados por `CALL` são
-encontrados na mesma pasta, por exemplo:
-`./build/cobol tests/oficial/coboldicas/PROG024A.cbl`.
+mainframe. O compilador encontra os copybooks e os subprogramas chamados
+por `CALL` nas pastas irmãs (`../NOME/`), por exemplo:
+`./build/cobol saida/PROG024A/PROG024A.cbl`.
 
-Para compilar e executar todos: `tests/oficial/rodar_coboldicas.sh`. Os
-executáveis, os `.c` e os diagnósticos (`.diag`) ficam em `saida/`. Cada
-execução fica em `saida/execucao/<programa>/` (`out.txt`, `err.txt` e os
-arquivos usados), e o resumo vai para `saida/resultado.tsv`. Cada
-programa roda com a entrada padrão vazia e limite de 10 s. Um arquivo de
-entrada que falte (status 35) é criado vazio, e o programa roda de novo.
+Para compilar e executar todos: `tests/rodar_testes.sh`. A pasta
+`saida/<programa>/` guarda, versionados, o fonte e os arquivos de entrada
+(`.dat`) escritos à mão para os programas que leem arquivos. A compilação
+gera ali o `.c` e o executável. No terminal, cada programa roda de forma
+interativa, e o que os `ACCEPT` pedem é digitado durante a execução. Sem
+terminal, roda com a entrada padrão vazia e limite de 10 s. Em ambos os
+casos, o programa roda numa cópia temporária dos `.dat`.
+
+Resultado em 10/12/2026 sem terminal (83 programas do Coboldicas e o
+chamador `CHAMA02`): 59 executam até o fim com código 0, 10 param por falta
+de entrada no teclado (os mesmos da tabela abaixo) e 15 não compilam. Com
+os `.dat` de `saida/`, os programas que leem arquivos processam registros
+de exemplo, em vez de arquivos vazios. Alguns resultados dependem da data
+do dia: PROG025A calcula os dias de atraso dos boletos, e REL0001A,
+REL0002A, PROG023D, PROG023E e PROG028A gravam data e hora.
 
 Resultado em 09/12/2026 (83 programas):
 

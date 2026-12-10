@@ -554,7 +554,8 @@ static int arquivo_existe(const char *caminho) {
   return stat(caminho, &info) == 0 && S_ISREG(info.st_mode);
 }
 
-/* Procura o copybook: pasta do arquivo que tem o COPY, pastas de -I, pastas
+/* Procura o copybook: pasta do arquivo que tem o COPY, pasta irma com o nome
+   do copybook (../NOME/, como em saida/NOME/NOME.cpy), pastas de -I, pastas
    da variavel COBCPY (separadas por ':') e a pasta atual; em cada uma tenta
    o nome puro e as extensoes usuais. */
 static int localizar_copybook(const char *nome, const char *biblioteca, char *caminho) {
@@ -562,8 +563,10 @@ static int localizar_copybook(const char *nome, const char *biblioteca, char *ca
                                     ".COPY"};
   const char *pastas[MAX_DIRETORIOS_COPY + 40];
   int total = 0;
-  char cobcpy[PATH_MAX];
+  char cobcpy[PATH_MAX], irma[PATH_MAX];
   pastas[total++] = diretorio_atual;
+  snprintf(irma, sizeof irma, "%.3800s/../%s", diretorio_atual, nome);
+  if (nome[0] != '/') pastas[total++] = irma;
   for (int i = 0; i < total_diretorios_copy; i++) pastas[total++] = diretorios_copy[i];
   const char *ambiente = getenv("COBCPY");
   if (ambiente && *ambiente) {
@@ -959,7 +962,7 @@ void preprocessar(FILE *arquivo) {
 
 /* Opcoes da linha de comando (secao 5: geracao de codigo). */
 static const char *opcao_saida = NULL;  /* -o executavel */
-static const char *opcao_pasta = "saida"; /* -d pasta dos programas gerados */
+static const char *opcao_pasta = NULL;  /* -d pasta dos programas gerados */
 static int opcao_so_c = 0;              /* -C: gera o C e nao chama o GCC */
 static int opcao_executar = 0;          /* -x: executa o programa gerado */
 static int opcao_silencioso = 0;        /* -q: sem tabelas de analise */
@@ -1004,20 +1007,28 @@ static int criar_pasta(const char *pasta) {
   return 0;
 }
 
-/* Programas gerados ficam em opcao_pasta (padrao: saida/). Um -o com '/'
-   indica o caminho completo e dispensa a pasta. */
+/* Programas gerados ficam em opcao_pasta (-d). Sem -d, ficam na pasta do
+   fonte: dir/prog.cbl gera dir/prog e dir/prog.c. Um -o com '/' indica o
+   caminho completo e dispensa a pasta. */
 static int nomes_de_saida(void) {
-  if (opcao_saida && strchr(opcao_saida, '/')) {
-    snprintf(caminho_executavel, sizeof caminho_executavel, "%s", opcao_saida);
-  } else if (opcao_saida) {
-    snprintf(caminho_executavel, sizeof caminho_executavel, "%s/%s", opcao_pasta, opcao_saida);
+  char base[256];
+  if (opcao_saida) {
+    snprintf(base, sizeof base, "%s", opcao_saida);
   } else {
     char copia[PATH_MAX];
     snprintf(copia, sizeof copia, "%s", strcmp(fonte, "<stdin>") ? fonte : "programa");
-    char *base = basename(copia);
+    snprintf(base, sizeof base, "%s", basename(copia));
     char *ponto = strrchr(base, '.');
     if (ponto && ponto != base) *ponto = '\0';
+  }
+  if (opcao_saida && strchr(opcao_saida, '/'))
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%s", opcao_saida);
+  else if (opcao_pasta)
     snprintf(caminho_executavel, sizeof caminho_executavel, "%s/%s", opcao_pasta, base);
+  else {
+    char copia[PATH_MAX];
+    snprintf(copia, sizeof copia, "%s", strcmp(fonte, "<stdin>") ? fonte : "./programa");
+    snprintf(caminho_executavel, sizeof caminho_executavel, "%.*s/%s", 3800, dirname(copia), base);
   }
   snprintf(caminho_c, sizeof caminho_c, "%s.c", caminho_executavel);
   /* Cria a pasta de destino do executavel. */
@@ -1035,8 +1046,9 @@ static int nomes_de_saida(void) {
 
 /* ===================== CALL estatico =====================
    Cada CALL 'NOME' e ligado ao subprograma NOME: o compilador procura o
-   fonte (NOME.cbl, NOME.cob...) na pasta do fonte principal, nas pastas de
-   -I e na pasta atual, gera o C dele como modulo (-m, em outro processo) e
+   fonte (NOME.cbl, NOME.cob...) na pasta do fonte principal, na pasta irma
+   com o nome do subprograma (../NOME/, como em saida/NOME/NOME.cbl), nas
+   pastas de -I e na pasta atual, gera o C dele como modulo (-m, em outro processo) e
    liga tudo num executavel. Os modulos podem chamar outros (busca em
    largura, cada programa uma vez). */
 #define MAX_MODULOS 64
@@ -1050,9 +1062,14 @@ static int localizar_programa(const char *nome, char *caminho) {
   for (; nome[k] && k + 1 < sizeof minusculo; k++)
     minusculo[k] = (char)tolower((unsigned char)nome[k]);
   minusculo[k] = '\0';
-  const char *pastas[MAX_DIRETORIOS_COPY + 2];
+  const char *pastas[MAX_DIRETORIOS_COPY + 4];
+  char irma[PATH_MAX], irma_minusculo[PATH_MAX];
+  snprintf(irma, sizeof irma, "%.3800s/../%.200s", pasta_fonte, nome);
+  snprintf(irma_minusculo, sizeof irma_minusculo, "%.3800s/../%s", pasta_fonte, minusculo);
   int total = 0;
   pastas[total++] = pasta_fonte;
+  pastas[total++] = irma;
+  pastas[total++] = irma_minusculo;
   for (int i = 0; i < total_diretorios_copy; i++) pastas[total++] = diretorios_copy[i];
   pastas[total++] = ".";
   const char *nomes[] = {nome, minusculo};
@@ -1286,7 +1303,7 @@ int main(int argc, char *argv[]) {
   FILE *arquivo = stdin;
   const char *uso =
     "Uso: %s [-d pasta] [-o executavel] [-I pasta] [-C] [-m] [-x] [-q] [fonte.cob]\n"
-    "  -d pasta pasta dos programas gerados (padrao: saida)\n"
+    "  -d pasta pasta dos programas gerados (padrao: a pasta do fonte)\n"
     "  -o nome  nome do executavel na pasta (padrao: nome do fonte sem\n"
     "           extensao); com '/', caminho completo\n"
     "  -C       so gera o codigo C (nome.c), sem chamar o GCC\n"

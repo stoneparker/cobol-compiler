@@ -18,16 +18,16 @@ Build:
 
 ```sh
 mkdir -p build
-bison -o build/parser.tab.c parser.y     # parser.y -> build/parser.tab.c
-flex -o build/lex.yy.c cobol.l           # cobol.l  -> build/lex.yy.c
+bison -o build/parser.tab.c parser.y
+flex -o build/lex.yy.c cobol.l
 gcc -O2 -I. -Ibuild build/lex.yy.c build/parser.tab.c semantico.c ast.c gerador.c origem.c -o build/cobol
 ```
 
 Uso e testes:
 
 ```sh
-./build/cobol programa.cob   # analisa e gera saida/programa (e saida/programa.c)
-./saida/programa             # executa o programa compilado
+./build/cobol saida/BUSCA01A/BUSCA01A.cbl  # gera saida/BUSCA01A/BUSCA01A (e BUSCA01A.c)
+cd saida/BUSCA01A && ./BUSCA01A            # executa na pasta do programa
 gcc teste_semantico.c semantico.c ast.c origem.c -o build/teste_semantico && ./build/teste_semantico > /dev/null
 python3 tests/test_parser.py # testes de ponta a ponta (usam build/cobol)
 ```
@@ -36,12 +36,16 @@ Depois de mudar o `parser.y` ou o `cobol.l`, rode o `bison` ou o `flex` de
 novo antes do `gcc`. Sem isso, o binário é montado com um `parser.tab.c` ou
 um `lex.yy.c` antigo. O `bison` deve terminar sem avisos: a gramática declara
 os conflitos esperados com `%expect` (veja `docs/arquitetura.md`, seção 5.4).
+As regras e validações da análise sintática estão listadas em
+`docs/analise_sintatica.md`.
+As funções do runtime usadas pelo C gerado estão descritas em
+`docs/runtime.md`.
 
 Opções do compilador:
 
 | Opção | Efeito |
 | --- | --- |
-| `-d pasta` | pasta dos programas gerados (padrão: `saida`, criada se não existir) |
+| `-d pasta` | pasta dos programas gerados (padrão: a pasta do fonte; criada se não existir) |
 | `-o nome` | nome do executável dentro da pasta (padrão: nome do fonte sem extensão); com `/`, caminho completo |
 | `-C` | gera só o código C (`nome.c`), sem chamar o GCC |
 | `-x` | executa o programa logo depois de compilar |
@@ -49,7 +53,7 @@ Opções do compilador:
 | `-I pasta` | procura copybooks (`COPY`) e subprogramas (`CALL`) também nesta pasta (pode repetir) |
 | `-m` | gera só o C de um subprograma (módulo sem `main`); usado internamente pelo `CALL` |
 
-Exemplo: `./build/cobol -q -x tests/exemplo.cob` compila e executa em seguida.
+Exemplo: `./build/cobol -q -x saida/exemplo/exemplo.cob` compila e executa em seguida.
 
 O executável mostra, nesta ordem: a separação de colunas, a tabela de
 tokens, o resultado da análise sintática, o da análise semântica (tabela de
@@ -150,7 +154,7 @@ Formato dos diagnósticos por etapa:
 
 A especificação permite gerar C diretamente, sem código intermediário. O
 módulo `gerador.c` percorre a AST já validada pela análise semântica, gera
-`saida/nome.c` e chama `gcc -O1 -w -o saida/nome saida/nome.c -lm`. O C gerado inclui
+`nome.c` na pasta do fonte e chama `gcc -O1 -w -o nome nome.c -lm` nessa pasta. O C gerado inclui
 `runtime/cobol_rt.c`, que implementa a semântica do COBOL. O compilador
 procura o runtime ao lado do executável (`runtime/` ou `../runtime/`); a
 variável `COBOL_RUNTIME` indica outro caminho.
@@ -189,8 +193,9 @@ Tradução adotada:
   `SEQUENTIAL` (registros de tamanho fixo) com `OPEN`, `READ ... INTO`, `AT
   END`, `WRITE ... FROM`, `ADVANCING`, `REWRITE`, `CLOSE` e `FILE STATUS`.
 - **CALL estático.** `CALL 'NOME' USING a b` chama o subprograma `NOME`. O
-  compilador procura `NOME.cbl`/`.cob` na pasta do fonte, nas pastas de `-I`
-  e na pasta atual. Ele gera o C desse fonte como módulo (`saida/NOME.c`,
+  compilador procura `NOME.cbl`/`.cob` na pasta do fonte, na pasta irmã
+  `../NOME/` (como em `saida/NOME/NOME.cbl`), nas pastas de `-I` e na pasta
+  atual. Ele gera o C desse fonte como módulo (`NOME.c`, na pasta do executável,
   função `COB_NOME`) num processo separado (`-m`) e liga tudo num executável
   só. Subprogramas que chamam outros também funcionam. Os argumentos são
   passados por referência e a `LINKAGE SECTION` do módulo aponta para eles.
@@ -236,11 +241,50 @@ um aviso (severidade W da seção 6) no stderr, no formato
 
 ## Validação dos fontes oficiais
 
-`tests/oficial/validar.sh` compila e executa os sete fontes oficiais com
-entradas fixas. As entradas, os resultados esperados e os observados estão
-em `docs/validacao_oficiais.md`.
-`tests/oficial/rodar_coboldicas.sh` compila e executa os 83 programas do
-Coboldicas (`tests/oficial/coboldicas/`) e resume o resultado.
+Cada programa de teste tem a sua pasta em `saida/<programa>/`, com o fonte
+(`<programa>.cbl` ou `.cob`) e, quando ele lê arquivos, os `.dat` de
+entrada escritos à mão. A compilação gera na mesma pasta o `.c` e o
+executável (e os `.c` dos subprogramas de `CALL`), que o git ignora.
+Copybooks e subprogramas também têm pasta própria
+(`saida/COD001A/COD001A.cpy`, `saida/PROGDATA/PROGDATA.cbl`), e o
+compilador os procura nas pastas irmãs (`../NOME/`). Assim, não é preciso
+usar `-I`.
+
+```
+saida/PROG024A/
+  PROG024A.cbl      fonte
+  BIBLIOTECA.dat    arquivo lido pelo programa
+  PROG024A.c        gerado: C do programa
+  PROGDATA.c        gerado: C do subprograma chamado (saida/PROGDATA/)
+  PROG024A          gerado: executável
+```
+
+`tests/rodar_testes.sh` compila e executa todos os programas de `saida/`
+(os 83 do Coboldicas, o chamador `CHAMA02`, `exemplo` e `validacao`) e
+resume o resultado. Com nomes de programas como argumentos, roda só esses
+(ex.: `tests/rodar_testes.sh BUSCA01A`). No terminal, cada programa roda de
+forma interativa: a saída aparece na tela e os `ACCEPT` esperam o que você
+digitar. O programa roda numa cópia temporária dos `.dat`, para não alterar
+os arquivos versionados; os arquivos gravados ficam nessa pasta temporária,
+cujo caminho é mostrado no fim. Sem terminal (`... < /dev/null`), cada
+programa roda com a entrada vazia e limite de 10 s.
+
+`tests/validar.sh` compila e executa os sete fontes oficiais com entradas
+fixas. As entradas, os resultados esperados e os observados estão em
+`docs/validacao_oficiais.md`.
+
+Para executar à mão, entre na pasta do programa, porque os arquivos são
+abertos pelo nome relativo à pasta atual:
+
+```sh
+./build/cobol saida/BUSCA01A/BUSCA01A.cbl
+cd saida/BUSCA01A
+./BUSCA01A                 # digite o CPF, ex.: 22222222222
+```
+
+Um programa que grava em arquivos (ex.: PROG024A, que regrava
+`BIBLIOTECA.dat`) altera a cópia versionada quando é executado à mão;
+`git checkout saida/` restaura os arquivos.
 
 ## Testes
 
