@@ -604,6 +604,11 @@ comportamento desejado:
 - uma lista de operandos do `STRING` continua enquanto vier um operando;
 - `(` depois de uma referência é subscrito, `EXIT PERFORM` é uma instrução só.
 
+A explicação completa (como o parser empilha e reduz, o *dangling else*
+passo a passo, quando o shift **não** é a escolha e a lista das
+construções que geram os 395 conflitos) está em
+[`analise_sintatica.md`, seção 12](analise_sintatica.md#12-conflitos-shiftreduce).
+
 Não há conflitos reduce/reduce. Para ver os estados, rode
 `bison -Wcounterexamples -v parser.y` e abra o `parser.output`.
 

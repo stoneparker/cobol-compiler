@@ -11,7 +11,8 @@ recusa, e diz, para cada item, **como** a regra foi implementada:
 | **[W]** | **Aviso**: alerta que não interrompe a compilação (`area_a`/`aviso`). | ações |
 | **[M]** | **Mensagem adaptada**: o erro é detectado pelo Bison, mas o texto "esperado X" é escolhido por `mensagem_de_erro`. | `mensagem_de_erro`, `yyreport_syntax_error` |
 
-A visão de arquitetura (técnica LALR(1), opções do Bison, conflitos) está em
+Os conflitos shift/reduce estão explicados em detalhe na seção 12. A
+visão de arquitetura (técnica LALR(1), opções do Bison) está em
 [`arquitetura.md`, seção 5](arquitetura.md#5-análise-sintática). Aqui o foco
 são as regras da linguagem.
 
@@ -150,7 +151,7 @@ Forma: `nível [nome\|FILLER] [REDEFINES ref] cláusulas... .`
 | 6.5 | Sentença = uma ou mais instruções terminadas por ponto. Ponto isolado é sentença vazia. | [B] | `esperado .` | `sentenca`: 1617; ponto isolado em `item_procedimento`: 1607 |
 | 6.6 | Sentenças antes do primeiro parágrafo formam um parágrafo sem nome. | ação | — | `sentenca` (parágrafo sem nome): 1620 |
 | 6.7 | Uma palavra que não inicia instrução, onde se espera instrução. | [B] detecta; [M] | `esperado instrucao` | `instrucao`: 1661; `mensagem_de_erro()`: 3401 |
-| 6.8 | Instruções aninhadas (corpo de `IF`, `PERFORM`, `AT END`...) terminam no ponto, no terminador explícito (`END-IF`...) ou no terminador da instrução que as contém. | [B] blocos + conflitos shift/reduce resolvidos por "o mais interno leva" (`%expect 395`). | — | `bloco`: 1655; `%expect`: 974 |
+| 6.8 | Instruções aninhadas (corpo de `IF`, `PERFORM`, `AT END`...) terminam no ponto, no terminador explícito (`END-IF`...) ou no terminador da instrução que as contém. | [B] blocos + conflitos shift/reduce resolvidos por "o mais interno leva" (`%expect 395`; ver seção 12). | — | `bloco`: 1655; `%expect`: 974 |
 
 ## 7. Instruções
 
@@ -309,7 +310,177 @@ Exemplos (saída real do `build/cobol`):
 | instrução depois de `END PROGRAM` | `esperado fim do arquivo, encontrado 'DISPLAY'` |
 | `DISPLAY 'X'` no fim do arquivo | `esperado ., encontrado fim do arquivo` |
 
-## 12. Resumo: o que é Bison direto e o que foi adaptado
+## 12. Conflitos shift/reduce
+
+O `parser.y` declara `%expect 395` (linha 974): a gramática tem 395
+conflitos shift/reduce conhecidos, todos resolvidos do jeito certo pelo
+Bison. Esta seção explica o que isso significa.
+
+### 12.1 Como o parser do Bison trabalha
+
+O parser gerado é uma máquina com uma **pilha**. Ele lê os tokens da
+esquerda para a direita e, a cada passo, escolhe entre duas ações:
+
+- **shift (empilhar):** põe o próximo token na pilha e avança na entrada;
+- **reduce (reduzir):** percebe que o topo da pilha forma o lado direito
+  completo de uma regra e troca esses símbolos pelo lado esquerdo. É nesse
+  momento que a ação `{ ... }` da regra roda.
+
+Exemplo com `expressao: expressao '+' expressao`, lendo `A + B`:
+
+```
+pilha                    entrada   ação
+                         A + B     shift A
+A                        + B       reduce: A vira expressao
+expressao                + B       shift +
+expressao +              B         shift B
+expressao + B                      reduce: B vira expressao
+expressao + expressao              reduce: tudo vira expressao
+expressao                          fim
+```
+
+Para escolher, o parser olha **o estado atual e um único token adiante**
+(o "1" de LALR(1)). A tabela gerada pelo Bison diz a ação para cada par
+estado + próximo token.
+
+### 12.2 O que é um conflito
+
+Um **conflito shift/reduce** acontece quando, num mesmo estado e com o
+mesmo próximo token, a gramática permite as duas ações. Existem então
+duas árvores válidas para a mesma entrada, e um token adiante não basta
+para escolher.
+
+### 12.3 O exemplo clássico: *dangling else*
+
+Em COBOL, o `END-IF` é opcional. A regra do `IF` (`i_if`, linha 1751),
+sem as ações, é:
+
+```yacc
+i_if: K_IF condicao then_opt bloco senao_opt end_if_opt ;
+senao_opt: %empty | K_ELSE bloco ;          /* linha 1763 */
+end_if_opt: %empty | K_END_IF ;             /* linha 1770 */
+```
+
+Este fonte:
+
+```cobol
+IF A = 1
+   IF B = 2
+      DISPLAY "X"
+ELSE
+   DISPLAY "Y".
+```
+
+Quando o parser termina o `DISPLAY "X"` e o próximo token é `ELSE`:
+
+```
+pilha:  IF A=1   IF B=2   DISPLAY "X"        ← topo: o IF interno, ainda aberto
+token:  ELSE
+```
+
+- **reduce:** fecha o `IF` interno agora, sem `ELSE` (`senao_opt` vazio).
+  O `ELSE` sobra para o `IF` **externo**:
+  ```
+  IF A = 1
+     IF B = 2 DISPLAY "X"        ← IF interno termina aqui
+  ELSE DISPLAY "Y"               ← ELSE do IF externo
+  ```
+- **shift:** empilha o `ELSE` e continua o `IF` **interno**:
+  ```
+  IF A = 1
+     IF B = 2 DISPLAY "X"
+              ELSE DISPLAY "Y"   ← ELSE do IF interno
+  ```
+
+As duas árvores valem pela gramática, e o próximo token é o mesmo: é o
+conflito. O mesmo acontece com um `END-IF` depois de dois `IF` aninhados:
+ele pode fechar o interno (shift) ou sobrar para o externo (reduce).
+
+### 12.4 Por que o Bison escolhe shift, e por que está certo
+
+Num conflito shift/reduce **sem regra de precedência**, o Bison escolhe
+**shift** por padrão. Shift quer dizer **continuar a construção atual**;
+reduce quer dizer **fechá-la antes de consumir o token**. Como a
+construção aberta no topo da pilha é sempre a mais interna, o efeito do
+shift é que **o token passa a pertencer à construção mais interna ainda
+aberta**: o `ELSE` fica com o `IF` mais próximo.
+
+É a regra do COBOL (e do C e do Pascal): um `ELSE` pertence ao `IF` mais
+próximo que ainda não tem `ELSE`. Quem quiser o `ELSE` no `IF` externo
+escreve `END-IF` para fechar o interno. O padrão do Bison coincide com a
+linguagem, e por isso esses conflitos são aceitos.
+
+Três cuidados para não generalizar demais:
+
+1. **"Mais interno" é efeito, não definição.** Tecnicamente, shift só
+   quer dizer "empilhe o token e continue lendo".
+2. **Nem todo conflito shift/reduce se resolve com shift.** O "sempre
+   shift" vale só quando não há precedência declarada. Com `%left` ou
+   `%right`, o Bison decide pela precedência e muitas vezes escolhe
+   reduce. Exemplo: `A - B - C` com `%left '+' '-'` (linha 1105):
+   ```
+   pilha:  A - B          token: -
+   shift  → A - (B - C)   (errado para subtração)
+   reduce → (A - B) - C   ← o %left manda reduzir
+   ```
+   Aqui "a construção mais recente" levaria ao resultado errado. Esses
+   casos não geram aviso e não entram no `%expect`.
+3. **O shift padrão só é certo porque a linguagem quer "o mais interno".**
+   Numa linguagem que quisesse o contrário, seria preciso reescrever a
+   gramática ou declarar precedência.
+
+### 12.5 De onde vêm os 395 conflitos
+
+São todos do mesmo tipo "o mais interno leva", em várias construções
+(cada uma gera conflitos em vários estados da tabela):
+
+| Construção | Exemplo | O shift faz |
+| --- | --- | --- |
+| `ELSE` e terminadores opcionais (`END-IF`, `END-READ`, `END-PERFORM`...) | `IF ... IF ... ELSE` | o `ELSE`/`END-xxx` fica com a instrução mais interna |
+| frases condicionais | `READ` dentro de `IF`, seguido de `AT END` | `AT END`, `NOT AT END`, `ON SIZE ERROR`, `INVALID KEY`, `ON OVERFLOW` ficam com a instrução mais interna que os aceita |
+| blocos (`bloco`, linha 1655) | `IF A = 1 DISPLAY X MOVE 1 TO B` | o bloco continua enquanto vier outro verbo |
+| listas do `STRING` | `STRING A B DELIMITED ...` | a lista continua enquanto vier operando |
+| subscritos | `TAB (I)` | `(` logo depois de um nome é subscrito dele |
+| `EXIT PERFORM` | `EXIT PERFORM` | é uma instrução só, não `EXIT` seguido de `PERFORM` |
+
+**`%expect 395` é uma proteção.** Com ele, o Bison não avisa sobre esses
+conflitos, mas **dá erro se o número mudar**. Se alguém editar a gramática
+e criar um conflito novo (que pode ser um erro de verdade), o `bison`
+reclama, e o conflito precisa ser analisado antes de o número ser
+atualizado.
+
+### 12.6 Shift/reduce × reduce/reduce
+
+| | shift/reduce | reduce/reduce |
+| --- | --- | --- |
+| o que é | dúvida entre continuar e fechar uma construção | dúvida entre **duas regras diferentes** para fechar |
+| escolha padrão do Bison | shift (aqui sempre a certa) | a regra que aparece primeiro no arquivo (quase sempre um erro de gramática) |
+| neste projeto | 395, todos do tipo "o mais interno leva" | **nenhum** |
+
+O caso `(A = 1) AND B` × `(A + B) > C` geraria um reduce/reduce: dentro do
+parêntese, `A` poderia ser reduzido como início de condição ou de
+expressão. Por isso ele é resolvido no adaptador (`AP_COND`/`AP_EXPR`,
+regra 9.6), antes de chegar ao Bison.
+
+### 12.7 Como ver os conflitos
+
+```sh
+bison -Wcounterexamples -v parser.y
+```
+
+- `-Wcounterexamples`: para cada conflito, mostra uma entrada de exemplo
+  com as duas árvores possíveis, como em 12.3.
+- `-v`: gera o `parser.output`, com todos os estados. Procurando
+  `conflict`, aparece cada estado em conflito, com as opções de shift e
+  de reduce.
+
+Como prova de entendimento, vale o exercício: pegar um conflito do
+`parser.output`, escrever a entrada COBOL que o provoca e dizer qual
+árvore o Bison escolhe.
+
+---
+
+## 13. Resumo: o que é Bison direto e o que foi adaptado
 
 | Implementado direto no Bison [B] | Precisou de adaptação |
 | --- | --- |
